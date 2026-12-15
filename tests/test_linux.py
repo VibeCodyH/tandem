@@ -174,3 +174,35 @@ def test_codex_provider_registry_and_discovery_ranking():
     assert "openai:gpt-6.3-astra" in CURATED_PLANNER_MODELS
     assert image_part(Frame(b"jpg", 10, 10, 0.0))["detail"] == "high"
 
+
+def test_open_command_and_decisive_local_open():
+    from freefall.act.events import HeldState, plan_events
+    from freefall.commands import Command, parse_line
+    from freefall.open_target import resolve_open_target
+
+    # First-class `open` command in planner grammar
+    cmd = parse_line('open "https://x.com"')
+    assert isinstance(cmd, Command) and cmd.verb == "open" and cmd.args["text"] == "https://x.com"
+    evs = plan_events(cmd, None, HeldState())
+    assert evs == [OSEvent("open", text="https://x.com")]
+
+    # Smart target resolution for "X", bare domains, apps
+    label, argv = resolve_open_target("X")
+    assert label == "https://x.com" and argv and "https://x.com" in argv
+
+    label2, argv2 = resolve_open_target("reddit.com/r/linux")
+    assert label2 == "https://reddit.com/r/linux" and argv2
+
+    # Instant offline local commands handle "open X" and "google ..." with zero questions
+    dry = DryRunBackend()
+    r = try_local_command("open X", dry, dry_run=True)
+    assert r.matched and "https://x.com" in r.summary
+
+    r2 = try_local_command("google herniated disc recovery", dry, dry_run=True)
+    assert r2.matched and "google.com/search?q=herniated+disc+recovery" in r2.summary
+
+    # Multi-step requests still go to the LLM planner (not short-circuited)
+    r3 = try_local_command("open X and find posts about Hyprland", dry, dry_run=True)
+    assert not r3.matched
+
+

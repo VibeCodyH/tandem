@@ -373,4 +373,11 @@ class LinuxBackend:
         if e.kind == "unicode":
             self._type_text(e.text or "")
             return
+        if e.kind == "open":
+            from ..open_target import launch_target
+
+            ok, msg = launch_target(e.text or "")
+            if not ok:
+                raise RuntimeError(msg)
+            return
         raise ValueError(f"unknown event kind {e.kind}")

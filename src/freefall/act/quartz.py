@@ -108,6 +108,13 @@ class QuartzBackend:
             ev = Q.CGEventCreateScrollWheelEvent(self.source, Q.kCGScrollEventUnitLine, 2, e.dy, e.dx)
             self._post(ev, e.flags)
             return
+        if e.kind == "open":
+            from ..open_target import launch_target
+
+            ok, msg = launch_target(e.text or "")
+            if not ok:
+                raise RuntimeError(msg)
+            return
         raise ValueError(f"unknown event kind {e.kind}")
 
 

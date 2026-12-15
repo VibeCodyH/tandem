@@ -39,6 +39,9 @@ class OSEvent:
         if self.kind == "unicode":
             t = self.text or ""
             return f"unicode({t[:40]!r}{'...' if len(t) > 40 else ''})"
+        if self.kind == "open":
+            t = self.text or ""
+            return f"open({t[:60]!r})"
         if self.kind == "sleep":
             return f"sleep({self.ms}ms)"
         return self.kind
@@ -171,6 +174,9 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
 
     if v == "wait":
         return [OSEvent("sleep", ms=a["ms"])]
+
+    if v == "open":
+        return [OSEvent("open", text=a["text"])]
 
     return []  # say, done, note, task, inspect: no OS input
 

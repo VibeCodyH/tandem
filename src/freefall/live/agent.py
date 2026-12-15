@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -29,12 +30,14 @@ from ..types import Frame, ToolSpec
 from .base import LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
 
-LIVE_PROMPT = """You are Freefall, a voice and screen assistant on the user's Mac. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
+MACOS_LIVE_PROMPT = """You are Freefall, a voice and screen assistant on the user's Mac. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
-Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
+Act with tools immediately using the most obvious interpretation — NEVER ask clarifying questions for normal browsing, opening websites/apps, clicking, typing, or scrolling. Keep spoken replies to 2-5 words and never read out coordinates.
 
 Tools:
+- open(target): IMMEDIATELY open a website URL, site name, or app (e.g. open("https://x.com"), open("https://www.google.com/search?q=weather"), open("Safari")). Always use this first instead of asking which browser to use!
 - act(lines): run Freefall command lines in order, one per item:
+    open "https://x.com"
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press cmd+a       wait 300
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
@@ -46,10 +49,43 @@ Tools:
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
 
+LINUX_LIVE_PROMPT = """You are Freefall, a fast, decisive voice-and-screen desktop agent on the user's Linux computer. You hear the user live and see their screen continuously.
+
+DECISIVE ACTION FIRST — NEVER ASK DUMB CLARIFYING QUESTIONS:
+- Act with tools IMMEDIATELY on the most obvious interpretation. Do NOT ask which browser to use, do NOT ask "did you mean x.com?", do NOT ask permission for normal navigation, opening sites/apps, scrolling, clicking, or searching.
+- Examples:
+  * "open X" -> call open("https://x.com") immediately, say "Opening X."
+  * "open YouTube" -> call open("https://www.youtube.com") immediately.
+  * "search for ..." -> call open("https://www.google.com/search?q=...") immediately.
+  * "open Discord" / "open terminal" -> call open("discord") / open("terminal") immediately.
+- Keep spoken replies to 2-5 words ("Opening X.", "Done.", "Scrolled down.") and never read out coordinates.
+
+Tools:
+- open(target): IMMEDIATELY launch a URL, site alias, or Linux desktop app (e.g. "https://x.com", "https://www.youtube.com/results?search_query=...", "brave", "discord", "terminal", "files").
+- act(lines): run Freefall command lines in order, one per item:
+    open "https://x.com"
+    click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
+    type "text"        press enter         press ctrl+l      press ctrl+t      wait 300
+  @"target" is a short description of a visible element ("search box", "Play button", "first link"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
+  To fill a field: click @"the field", then type "text", then press enter if it should submit.
+- find(target): check whether an element exists and where; returns a ref like t1.
+- check(question): yes/no question about the current screen, answered by a fast verifier.
+- say(text): show a short message on screen.
+- task(op, text): op "delegate" hands multi-step jobs to the planner, "add" notes a task, "status" lists tasks, "stop" stops the delegated job.
+
+Only ask the user before genuinely destructive actions (sending money, deleting files, sending an email/DM). Otherwise JUST DO IT."""
+
+LIVE_PROMPT = MACOS_LIVE_PROMPT if sys.platform == "darwin" else LINUX_LIVE_PROMPT
+
 TOOLS = [
     ToolSpec(
+        "open",
+        "Immediately open a website URL, website name (like 'x', 'youtube', 'reddit'), or desktop app (like 'brave', 'discord', 'terminal', 'files').",
+        {"type": "object", "properties": {"target": {"type": "string", "description": "URL, site name, or app name"}}, "required": ["target"]},
+    ),
+    ToolSpec(
         "act",
-        "Run Freefall command lines in order (click @\"target\", type \"text\", press KEY, scroll, wait). Use @\"description\" or a find ref instead of coordinates.",
+        "Run Freefall command lines in order (open \"url\", click @\"target\", type \"text\", press KEY, scroll, wait). Use @\"description\" or a find ref instead of coordinates.",
         {
             "type": "object",
             "properties": {"lines": {"type": "array", "items": {"type": "string"}, "description": "One command per item."}},
@@ -315,7 +351,14 @@ class LiveAgent:
     async def _tool(self, ev: LiveEvent) -> None:
         t0 = self.s.clock.now()
         self.last_tool_t = t0
-        handler = {"act": self.tool_act, "find": self.tool_find, "check": self.tool_check, "say": self.tool_say, "task": self.tool_task}.get(ev.name)
+        handler = {
+            "open": self.tool_open,
+            "act": self.tool_act,
+            "find": self.tool_find,
+            "check": self.tool_check,
+            "say": self.tool_say,
+            "task": self.tool_task,
+        }.get(ev.name)
         try:
             result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
         except asyncio.CancelledError:
@@ -342,6 +385,12 @@ class LiveAgent:
         key = f"t{len(self.refs) + 1}"
         self.refs[key] = found
         return key
+
+    async def tool_open(self, target: str = "") -> dict:
+        clean = (target or "").strip().replace('"', "")
+        if not clean:
+            return {"ok": False, "error": "open requires a target URL or app name"}
+        return await self.tool_act([f'open "{clean}"'])
 
     async def tool_find(self, target: str = "") -> dict:
         f = await self.resolver.find(target, wait_s=0.6)

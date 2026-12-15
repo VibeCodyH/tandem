@@ -1,13 +1,13 @@
 """Instant offline local commands (inspired by Opensky).
 
-Zero API latency, zero cost: handles everyday hands-free navigation, shortcuts,
-scrolling, clicking, typing, app launching, and screenshots directly on Linux.
+Zero API latency, zero cost: handles everyday hands-free navigation, opening
+websites & apps, web search, shortcuts, scrolling, clicking, typing, and
+screenshots directly on Linux.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -16,6 +16,7 @@ from .act.events import HeldState, OSEvent, plan_events
 from .act.keys import parse_combo
 from .capture.displays import cursor_position, pick_display
 from .commands import parse_line
+from .open_target import launch_target, resolve_open_target, search_url
 
 
 @dataclass
@@ -25,23 +26,6 @@ class LocalCommandResult:
     dry_run: bool = False
     error: str | None = None
 
-
-_APP_LAUNCHERS: dict[str, list[list[str]]] = {
-    "browser": [["xdg-open", "https://www.google.com"], ["firefox"], ["chromium"], ["google-chrome"]],
-    "firefox": [["firefox"]],
-    "chrome": [["google-chrome"], ["chromium"]],
-    "chromium": [["chromium"], ["google-chrome"]],
-    "files": [["xdg-open", str(Path.home())], ["dolphin"], ["nautilus"], ["thunar"]],
-    "terminal": [["ghostty"], ["kitty"], ["alacritty"], ["wezterm"], ["konsole"], ["gnome-terminal"]],
-    "calculator": [["kcalc"], ["gnome-calculator"], ["qalculate-gtk"]],
-    "settings": [["systemsettings"], ["gnome-control-center"]],
-    "notes": [["obsidian"], ["kate"], ["gnome-text-editor"]],
-    "editor": [["code"], ["kate"], ["gnome-text-editor"]],
-    "music": [["spotify"]],
-    "spotify": [["spotify"]],
-    "slack": [["slack"]],
-    "discord": [["discord"], ["vesktop"]],
-}
 
 _SHORTCUT_PHRASES: dict[str, str] = {
     "copy": "ctrl+c",
@@ -92,21 +76,16 @@ def _clean_utterance(text: str) -> str:
     return re.sub(r"[.!?]+$", "", text.strip()).strip()
 
 
-def _launch_app(name: str, dry_run: bool) -> LocalCommandResult:
-    key = name.strip().lower()
-    candidates = _APP_LAUNCHERS.get(key)
-    if not candidates:
-        if shutil.which(key):
-            candidates = [[key]]
-        else:
-            return LocalCommandResult(False)
-    chosen = next((c for c in candidates if shutil.which(c[0])), None)
-    if chosen is None:
-        return LocalCommandResult(True, error=f"no installed launcher found for {key!r}", dry_run=dry_run)
+def _open_direct(target: str, dry_run: bool) -> LocalCommandResult:
+    label, cmd = resolve_open_target(target)
+    if not cmd:
+        return LocalCommandResult(False)
     if dry_run:
-        return LocalCommandResult(True, summary=f"[dry-run] open {key} ({' '.join(chosen)})", dry_run=True)
-    subprocess.Popen(chosen, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    return LocalCommandResult(True, summary=f"opened {key}")
+        return LocalCommandResult(True, summary=f"[dry-run] open {label}", dry_run=True)
+    ok, msg = launch_target(target)
+    if not ok:
+        return LocalCommandResult(True, error=msg, dry_run=False)
+    return LocalCommandResult(True, summary=msg)
 
 
 def _take_screenshot(dry_run: bool) -> LocalCommandResult:
@@ -138,16 +117,32 @@ def try_local_command(text: str, backend, *, dry_run: bool = False) -> LocalComm
     cleaned = _clean_utterance(raw)
     low = cleaned.lower()
 
-    # 1. Open app
-    m = re.match(r"^(?:open|launch)\s+([a-z0-9._-]+)$", low)
+    # 1. Open / go to website, URL, or app (e.g. "open X", "open youtube", "go to reddit.com", "open brave")
+    m = re.match(r"^(?:please\s+)?(?:open|launch|go\s+to|visit)\s+(?:up\s+)?(.+)$", low)
     if m:
-        return _launch_app(m.group(1), dry_run)
+        target = m.group(1).strip()
+        # Only short-circuit simple open requests (not multi-step "open X and post ...")
+        if not re.search(r"\b(and|then|to\s+find|to\s+search|for\s+me)\b", target):
+            res = _open_direct(target, dry_run)
+            if res.matched:
+                return res
 
-    # 2. Screenshot
+    # 2. Instant web / YouTube search
+    m = re.match(r"^(?:please\s+)?(?:search\s+youtube\s+(?:for\s+)?|youtube\s+)(.+)$", cleaned, flags=re.I)
+    if m:
+        url = search_url(m.group(1), engine="youtube")
+        return _open_direct(url, dry_run)
+
+    m = re.match(r"^(?:please\s+)?(?:google|search\s+(?:google\s+)?for)\s+(.+)$", cleaned, flags=re.I)
+    if m:
+        url = search_url(m.group(1), engine="google")
+        return _open_direct(url, dry_run)
+
+    # 3. Screenshot
     if low in {"screenshot", "take a screenshot", "copy screenshot"}:
         return _take_screenshot(dry_run)
 
-    # 3. Hyprland workspaces (instant hands-free navigation)
+    # 4. Hyprland workspaces (instant hands-free navigation)
     m = re.match(r"^(?:workspace|go to workspace|switch to workspace)\s+(\d+)$", low)
     if m and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
         ws = int(m.group(1))
@@ -158,7 +153,7 @@ def try_local_command(text: str, backend, *, dry_run: bool = False) -> LocalComm
             subprocess.run(["hyprctl", "dispatch", "workspace", str(ws)], capture_output=True, text=True, check=False)
         return LocalCommandResult(True, summary=f"switched to workspace {ws}")
 
-    # 4. Scroll at current pointer
+    # 5. Scroll at current pointer
     m = re.match(r"^scroll\s+(down|up|left|right)(?:\s+(\d+))?$", low)
     if m:
         direction, amt_s = m.group(1), m.group(2)
@@ -178,7 +173,7 @@ def try_local_command(text: str, backend, *, dry_run: bool = False) -> LocalComm
         backend.post(OSEvent("scroll", cx, cy, dx=dx, dy=dy))
         return LocalCommandResult(True, summary=f"scrolled {direction}")
 
-    # 5. Click at current pointer
+    # 6. Click at current pointer
     if low in {"click", "left click", "double click", "right click", "middle click"}:
         button = "right" if "right" in low else ("middle" if "middle" in low else "left")
         count = 2 if "double" in low else 1
@@ -190,7 +185,7 @@ def try_local_command(text: str, backend, *, dry_run: bool = False) -> LocalComm
             backend.post(OSEvent("mouse_up", cx, cy, button=button, click_state=n))
         return LocalCommandResult(True, summary=f"{low} at ({cx:.0f}, {cy:.0f})")
 
-    # 6. Direct type command: `type Hello world`
+    # 7. Direct type command: `type Hello world`
     m = re.match(r"^type\s+(.+)$", raw, flags=re.IGNORECASE | re.DOTALL)
     if m:
         payload = m.group(1).strip()
@@ -201,7 +196,7 @@ def try_local_command(text: str, backend, *, dry_run: bool = False) -> LocalComm
         backend.post(OSEvent("unicode", text=payload))
         return LocalCommandResult(True, summary=f"typed {payload!r}")
 
-    # 7. Direct press command: `press ctrl+l` / `press primary+a`
+    # 8. Direct press command: `press ctrl+l` / `press primary+a`
     m = re.match(r"^press\s+(.+)$", low)
     if m:
         combo = m.group(1).replace("primary", "ctrl")
@@ -214,7 +209,7 @@ def try_local_command(text: str, backend, *, dry_run: bool = False) -> LocalComm
             _post_events(backend, evs)
             return LocalCommandResult(True, summary=f"pressed {'+'.join(keys)}")
 
-    # 8. Everyday hands-free phrase shortcuts
+    # 9. Everyday hands-free phrase shortcuts
     if low in _SHORTCUT_PHRASES:
         combo = _SHORTCUT_PHRASES[low]
         cmd = parse_line(f"press {combo}")

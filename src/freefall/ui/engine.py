@@ -133,6 +133,7 @@ class FreefallEngine(QObject):
         )
         cfg.live_provider = self.prefs.get("live_provider", cfg.live_provider)
         cfg.dry_run = self.prefs.get("mode", "dry-run") != "drive"
+        cfg.runs_dir = str(Path.home() / ".local" / "share" / "freefall" / "runs")
         return cfg
 
     # ------------------------------------------------------------ public slots
@@ -600,12 +601,24 @@ class FreefallEngine(QObject):
         rt_backend = None
         agent = None
         try:
-            rt_backend = make_live_rt(cfg.live_provider, cfg, silence_ms=cfg.live_silence_ms)
+            rt_kwargs: dict[str, Any] = {"silence_ms": cfg.live_silence_ms}
+            if split_spec(cfg.live_provider)[0] in {"openai-realtime", "realtime", "openai"}:
+                rt_kwargs["speak"] = bool(self.prefs.get("speak_replies", False))
+            rt_backend = make_live_rt(cfg.live_provider, cfg, **rt_kwargs)
             decider = get_decider("local", cfg)
             grounder = None
-            if cfg.grounder:
+            # Prefer dedicated grounder if its key is configured; otherwise fall
+            # back to the user's chosen planner model (e.g. openai:gpt-6.3-astra)
+            # so Live mode can still visually locate elements without a Gemini key!
+            for g_spec in (cfg.grounder, cfg.provider):
+                if not g_spec or g_spec.startswith("fake:"):
+                    continue
                 try:
-                    grounder = ProviderGrounder(cfg.grounder, cfg)
+                    vendor = split_spec(g_spec)[0]
+                    key_vendor = {"gemini-computer-use": "gemini", "claude": "anthropic", "google": "gemini"}.get(vendor, vendor)
+                    if vendor in {"codex", "ollama", "lmstudio", "vllm"} or cfg.api_key(key_vendor):
+                        grounder = ProviderGrounder(g_spec, cfg)
+                        break
                 except Exception:
                     grounder = None
 
