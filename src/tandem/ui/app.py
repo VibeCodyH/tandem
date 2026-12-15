@@ -66,7 +66,9 @@ LIVE_PRESETS = list(CURATED_LIVE_MODELS)
 
 STT_PRESETS = [
     "auto",
+    "openai:gpt-4o-transcribe",
     "openai:gpt-4o-mini-transcribe",
+    "parakeet:local",
     "gemini:gemini-2.5-flash",
     "mistral:voxtral-mini-latest",
     "groq:whisper-large-v3-turbo",

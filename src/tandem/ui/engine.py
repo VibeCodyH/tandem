@@ -455,33 +455,73 @@ class TandemEngine(QObject):
             self.state_changed.emit("Error")
             return
 
-        vad = EnergyVAD(rate=16000, margin_db=9.0, min_db=-42.0, start_ms=90, hangover_ms=520, noise_db=-42.0)
+        vad = EnergyVAD(rate=16000, margin_db=10.0, min_db=-46.0, start_ms=90, hangover_ms=900, noise_db=-52.0)
         self.log_line.emit(f"Listening ({stt.name}) — speak naturally")
         self.state_changed.emit("Listening")
 
+        utterance_q: asyncio.Queue[tuple[bytes, int] | None] = asyncio.Queue(maxsize=4)
+        busy = False
+
+        async def _mic_reader() -> None:
+            try:
+                async for chunk, rate in mic_chunks(rate=16000, chunk_ms=30):
+                    if not self._voice_on:
+                        break
+                    # Continuously drain PipeWire while busy/speaking so stale audio never queues up!
+                    if (
+                        busy
+                        or (self._active_task is not None and not self._active_task.done())
+                        or time.monotonic() < self._tts_mute_until
+                    ):
+                        vad.reset()
+                        self.mic_level.emit(0.0)
+                        continue
+                    self.mic_level.emit(pcm_rms(chunk))
+                    events = vad.feed(chunk)
+                    utterance = next((ev.pcm for ev in events if ev.kind == "end" and ev.pcm), None)
+                    if utterance is None:
+                        continue
+                    # Drop ultra-short clicks/pops (<320ms) or silent glitches before hitting STT
+                    if len(utterance) < int(rate * 2 * 0.32) or pcm_rms(utterance) < 0.010:
+                        continue
+                    if utterance_q.full():
+                        try:
+                            utterance_q.get_nowait()
+                        except asyncio.QueueEmpty:
+                            pass
+                    await utterance_q.put((utterance, rate))
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                self.log_line.emit(f"Mic error: {exc}")
+                self.error_occurred.emit(str(exc))
+                self.state_changed.emit("Error")
+            finally:
+                try:
+                    utterance_q.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
+
+        reader_task = asyncio.create_task(_mic_reader())
         try:
-            async for chunk, rate in mic_chunks(rate=16000, chunk_ms=30):
-                if not self._voice_on:
+            while self._voice_on:
+                item = await utterance_q.get()
+                if item is None or not self._voice_on:
                     break
-                # Mute mic while a task is running or local TTS is speaking
-                if (self._active_task is not None and not self._active_task.done()) or time.monotonic() < self._tts_mute_until:
-                    self.mic_level.emit(0.0)
-                    continue
-                self.mic_level.emit(pcm_rms(chunk))
-                events = vad.feed(chunk)
-                utterance = next((ev.pcm for ev in events if ev.kind == "end" and ev.pcm), None)
-                if utterance is None:
-                    continue
+                utterance, rate = item
+                busy = True
                 self.state_changed.emit("Thinking")
                 try:
                     transcript = await stt.transcribe(utterance, rate)
                 except Exception as exc:
                     self.log_line.emit(f"Transcription error: {exc}")
                     self.error_occurred.emit(str(exc))
+                    busy = False
                     self.state_changed.emit("Listening")
                     continue
                 transcript = transcript.strip()
                 if not transcript:
+                    busy = False
                     self.state_changed.emit("Listening")
                     continue
                 self.transcript_updated.emit(transcript)
@@ -490,17 +530,18 @@ class TandemEngine(QObject):
                     self.log_line.emit("Voice turned off by spoken command.")
                     break
                 await self._run_text_coro(transcript)
+                # Brief cool-down so any trailing TTS / click noise finishes before re-arming VAD
+                await asyncio.sleep(0.15)
+                busy = False
                 if not self.prefs.get("continuous_voice", True):
                     break
                 if self._voice_on:
                     self.state_changed.emit("Listening")
         except asyncio.CancelledError:
             pass
-        except Exception as exc:
-            self.log_line.emit(f"Mic error: {exc}")
-            self.error_occurred.emit(str(exc))
-            self.state_changed.emit("Error")
         finally:
+            reader_task.cancel()
+            await asyncio.gather(reader_task, return_exceptions=True)
             self._voice_on = False
             self.voice_toggled.emit(False)
             self.mic_level.emit(0.0)

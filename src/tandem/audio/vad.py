@@ -49,7 +49,7 @@ class EnergyVAD:
             self.noise_db = 0.95 * self.noise_db + 0.05 * db
         out: list[VADEvent] = []
         if not self._active:
-            self._pre = (self._pre + [pcm])[-10:]
+            self._pre = (self._pre + [pcm])[-12:]
             self._voiced_ms = self._voiced_ms + ms if voiced else 0
             if self._voiced_ms >= self.start_ms:
                 self._active = True
@@ -67,6 +67,14 @@ class EnergyVAD:
             self._buf = bytearray()
             self._pre = []
         return out
+
+    def reset(self) -> None:
+        """Drop any in-progress utterance/pre-roll after a command or TTS mute window."""
+        self._active = False
+        self._voiced_ms = 0
+        self._silent_ms = 0
+        self._buf = bytearray()
+        self._pre = []
 
     def flush(self) -> list[VADEvent]:
         if self._active and self._buf:

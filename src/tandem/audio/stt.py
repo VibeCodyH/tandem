@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import base64
 import io
+import os
+from pathlib import Path
 import time
 import wave
 from typing import Protocol
@@ -51,10 +53,14 @@ class OpenAITranscription:
             raise RuntimeError(f"no API key for STT {self.name}")
         t0 = time.perf_counter()
         headers = {"authorization": f"Bearer {self._key}"} if self._key else {}
+        form_data: dict[str, str] = {"model": self.model, "response_format": "json"}
+        lang = os.environ.get("TANDEM_STT_LANGUAGE", "en").strip()
+        if lang and lang.lower() != "auto":
+            form_data["language"] = lang
         resp = await client(self.base_url).post(
             f"{self.base_url}/audio/transcriptions",
             headers=headers,
-            data={"model": self.model, "response_format": "json"},
+            data=form_data,
             files={"file": ("audio.wav", pcm_to_wav(pcm, rate), "audio/wav")},
             timeout=httpx.Timeout(30.0),
         )
@@ -118,17 +124,76 @@ class FakeSTT:
         return " ".join(words[:n])
 
 
+class ParakeetLocalTranscription:
+    """Zero-API-key offline STT using locally installed Parakeet TDT 0.6B (sherpa-onnx)."""
+
+    _VENV_PY = Path.home() / ".local/share/parakeet-dictate/venv/bin/python"
+    _MODEL_DIR = Path.home() / ".paseo/models/local-speech/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"
+
+    def __init__(self, model: str = "local"):
+        self.model = model or "local"
+        self.name = f"parakeet:{self.model}"
+        self.last_ms = 0.0
+
+    @classmethod
+    def is_available(cls) -> bool:
+        return cls._VENV_PY.is_file() and (cls._MODEL_DIR / "encoder.int8.onnx").is_file()
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        import asyncio
+        import tempfile
+
+        if not self.is_available():
+            raise RuntimeError(
+                f"Local Parakeet model not found at {self._MODEL_DIR} (venv: {self._VENV_PY})"
+            )
+        t0 = time.perf_counter()
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            tf.write(pcm_to_wav(pcm, rate))
+            wav_path = tf.name
+        script = (
+            "import sys, wave, numpy as np, sherpa_onnx; "
+            "md, wp = sys.argv[1], sys.argv[2]; "
+            "r = sherpa_onnx.OfflineRecognizer.from_transducer("
+            "encoder=f'{md}/encoder.int8.onnx', decoder=f'{md}/decoder.int8.onnx', "
+            "joiner=f'{md}/joiner.int8.onnx', tokens=f'{md}/tokens.txt', "
+            "num_threads=4, model_type='nemo_transducer', provider='cpu'); "
+            "w = wave.open(wp, 'rb'); sr = w.getframerate(); "
+            "x = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0; "
+            "s = r.create_stream(); s.accept_waveform(sr, x); r.decode_stream(s); "
+            "print(s.result.text.strip())"
+        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                str(self._VENV_PY), "-c", script, str(self._MODEL_DIR), wav_path,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+            self.last_ms = (time.perf_counter() - t0) * 1000
+            if proc.returncode != 0:
+                raise RuntimeError(f"Parakeet STT failed: {err.decode(errors='replace')[:200]}")
+            return out.decode("utf-8", errors="replace").strip()
+        finally:
+            try:
+                os.unlink(wav_path)
+            except OSError:
+                pass
+
+
 def resolve_auto_stt(config: Config) -> str:
     """Pick the best STT spec for whichever API key is currently configured."""
     if config.api_key("openai"):
-        return "openai:gpt-4o-mini-transcribe"
+        return "openai:gpt-4o-transcribe"
     if config.api_key("gemini"):
         return "gemini:gemini-2.5-flash"
     if config.api_key("mistral"):
         return "mistral:voxtral-mini-latest"
     if config.api_key("groq"):
         return "groq:whisper-large-v3-turbo"
-    return "openai:gpt-4o-mini-transcribe"
+    if ParakeetLocalTranscription.is_available():
+        return "parakeet:local"
+    return "openai:gpt-4o-transcribe"
 
 
 def make_stt(spec: str, config: Config) -> STT:
@@ -137,6 +202,8 @@ def make_stt(spec: str, config: Config) -> STT:
     vendor, model = split_spec(spec)
     if vendor == "fake":
         return FakeSTT(model)
+    if vendor == "parakeet":
+        return ParakeetLocalTranscription(model or "local")
     if vendor in {"gemini", "google"}:
         return GeminiTranscription(model or "gemini-2.5-flash", config.api_key("gemini"), config.base_url("gemini"))
     if vendor in {"openai", "groq", "mistral", "openai-compatible"}:
