@@ -769,7 +769,7 @@ class FreefallWindow(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         w, h = float(self.width()), float(self.height())
-        radius = min(28.0, h / 2.0)
+        radius = min(20.0, h / 2.0)
         rect = QRectF(1.2, 1.2, w - 2.4, h - 2.4)
 
         clip = QPainterPath()

@@ -8,7 +8,7 @@ hl.window_rule({
     float       = true,
     pin         = true,
     move        = "(monitor_w-window_w)/2 28",
-    rounding    = 28,
+    rounding    = 20,
     border_size = 0,
 })
 
