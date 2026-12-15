@@ -2,15 +2,17 @@
 
 **Talk to your Linux desktop, and let it do the clicking.**
 
-Tandem is a tiny, frosted-glass voice bar for Linux that lets you and your AI work side-by-side — *in tandem*. Hit one shortcut, say what you want, and watch it open sites, click around, scroll, type, and jump across all of your monitors without you having to reach for the mouse.
+Voice-driven desktop control shouldn't be locked behind a Mac and a $100/month subscription. **Tandem** brings effortless, hands-free accessibility to everyone — *yes, even Linux users*.
 
-Built for **Linux first** (especially Wayland & Hyprland multi-monitor setups, plus X11), completely open source, and works with whatever AI model you already pay for.
+Hit one shortcut, say what you want, and work side-by-side with your AI — *in tandem*. Whether you're recovering from an injury, dealing with RSI, eating lunch, or just don't feel like reaching for the mouse, Tandem lets you open sites, click around, scroll, type, and jump across all of your monitors just by talking.
 
 ---
 
 ## Why Tandem?
 
-Sometimes your hands are busy — or resting, or recovering from an injury — and you just want to lean back and say:
+Most computer-use and accessibility voice tools treat Linux like an afterthought (if they support it at all). Tandem is built for **Linux first** — Wayland, Hyprland, multi-monitor setups, PipeWire mics, X11 — completely open source, and works with whatever AI model you already use.
+
+Just lean back and say things like:
 
 - *"Open X"*
 - *"Click my notifications"*
@@ -18,17 +20,17 @@ Sometimes your hands are busy — or resting, or recovering from an injury — a
 - *"Open YouTube and search for lo-fi beats"*
 - *"Copy that"* / *"Paste"* / *"Close tab"* / *"Workspace 2"*
 
-When you aren't using it, Tandem stays quietly tucked in your system tray. Hit **`Alt + Space`** and a small frosted-glass pill floats right on top of your windows, listens to you naturally, shows a little glow while it's thinking and acting, and tucks itself back away when you're done.
+When you aren't using it, Tandem stays quietly tucked in your system tray. Hit **`Alt + Space`** and a small frosted-glass pill floats right on top of your windows, listens to you naturally, shows a live glow while it's thinking and acting, and tucks itself back away when you're done.
 
 ---
 
-## What makes it feel good
+## Built to actually be usable hands-free
 
-- **Hands-free by default** — No awkward holding down three keys while talking. Tap `Alt + Space`, talk normally, and Tandem listens for when you finish speaking.
-- **Sees all your screens at once** — Have two or three monitors? Tandem watches all of them together and moves straight to the right screen without you nudging the mouse over there.
-- **Fast for the everyday stuff** — Simple things like opening sites (`open X`, `open YouTube`, `google ...`), scrolling, clicking, copy/paste, and switching tabs happen instantly on your machine without waiting on an AI model.
-- **Use any AI you want** — Plug in OpenAI, Google Gemini, Claude, OpenRouter, Mistral, Ollama (fully local), or your existing ChatGPT Codex login. Tandem even fetches the models your account already has access to.
-- **You're always in charge** — Double-tap **`Esc`** anywhere on your computer to stop everything instantly. Touch your real mouse or keyboard and Tandem steps back. Risky actions (sending, deleting, buying) ask you first.
+- **No hand gymnastics** — You shouldn't need two hands to hold down a push-to-talk combo while speaking. Tap `Alt + Space` once, talk normally, and Tandem knows when you finish speaking.
+- **Sees all your monitors at once** — Dual or triple screens? Tandem watches all of them together and clicks straight onto the right monitor without you having to drag your cursor over there first.
+- **Instant for everyday navigation** — Opening sites (`open X`, `open YouTube`, `google ...`), scrolling, clicking, copy/paste, and switching tabs or workspaces happen locally in milliseconds — no waiting on the cloud.
+- **Bring your own AI** — Works with OpenAI, Google Gemini, Claude, OpenRouter, Mistral, Ollama (fully local & private), or your signed-in ChatGPT Codex CLI. Tandem even pulls the models your account already has access to.
+- **You stay in charge** — Double-tap **`Esc`** anywhere on your computer to stop everything instantly. Touch your real mouse or keyboard and Tandem pauses. Risky actions (sending, deleting, buying) always ask you first.
 
 ---
 
@@ -52,17 +54,17 @@ Start Tandem quietly in your system tray:
 tandem app --tray
 ```
 
-Click the **⋯** button on the pill → **Settings & API Keys** to drop in your API key (saved safely in your system keyring) and pick your favorite model.
+Click **⋯** on the pill → **Settings & API Keys** to drop in your API key (stored safely in your system keyring) and pick your favorite model.
 
 ### Everyday shortcuts (Hyprland)
 
-Drop [packaging/hyprland/tandem.lua](packaging/hyprland/tandem.lua) into your Hyprland config so the pill always floats on top with real frosted blur:
+Drop [packaging/hyprland/tandem.lua](packaging/hyprland/tandem.lua) into your Hyprland config so the pill always floats on top with real frosted glass blur:
 
 - **`Alt + Space`** — Pop up Tandem and start talking (hit it again to stop & tuck away)
 - **`Super + Alt + F`** — Show or hide the bar without turning on the mic
 - **`Esc` twice anywhere** — Emergency stop
 
-### Want to use it from the terminal?
+### Want to run it from the terminal?
 
 ```bash
 tandem run --dry-run --provider fake:demo --text "try a safe preview"
