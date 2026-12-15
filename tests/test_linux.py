@@ -1,0 +1,157 @@
+"""Linux-specific unit tests (offline, no real input injected)."""
+from __future__ import annotations
+
+import json
+import time
+
+from freefall.act.events import OSEvent
+from freefall.act.interrupt import ESC_KEYCODE, UserInputMonitor
+from freefall.act.keys import KEY_CODES
+from freefall.act.linux import LINUX_KEY_NAMES, LinuxBackend, linux_keycode
+from freefall.act.quartz import DryRunBackend
+from freefall.audio.sources import pcm_rms
+from freefall.audio.stt import GeminiTranscription, make_stt, resolve_auto_stt
+from freefall.capture.displays import (
+    display_at,
+    parse_hyprland_monitors,
+    parse_sway_outputs,
+    parse_wlr_randr,
+    parse_xrandr,
+)
+from freefall.config import Config
+from freefall.local_commands import try_local_command
+from freefall.safety.killswitch import KillSwitch
+from freefall.ui.ipc import IPCServer, send_ctl
+
+
+def test_parse_hyprland_dual_monitors_and_rotation():
+    raw = json.dumps([
+        {"id": 0, "name": "DP-2", "width": 2560, "height": 1440, "x": 0, "y": 0, "scale": 1, "transform": 0, "focused": False, "disabled": False},
+        {"id": 1, "name": "DP-3", "width": 2560, "height": 1440, "x": 2560, "y": 0, "scale": 1, "transform": 1, "focused": True, "disabled": False},
+        {"id": 2, "name": "HDMI-1", "width": 1920, "height": 1080, "x": 5120, "y": 0, "scale": 1, "transform": 0, "focused": False, "disabled": True},
+    ])
+    ds = parse_hyprland_monitors(raw)
+    assert len(ds) == 2
+    # Main (focused) sorted first
+    assert ds[0].name == "DP-3"
+    assert ds[0].is_main is True
+    # transform=1 swaps width/height
+    assert (ds[0].width_pt, ds[0].height_pt) == (1440.0, 2560.0)
+    assert ds[1].name == "DP-2"
+    assert display_at(100, 100, ds).name == "DP-2"
+    assert display_at(3000, 500, ds).name == "DP-3"
+
+
+def test_parse_sway_wlr_and_xrandr():
+    sway = parse_sway_outputs(json.dumps([
+        {"name": "eDP-1", "active": True, "focused": True, "scale": 2.0, "rect": {"x": 0, "y": 0, "width": 1440, "height": 900}},
+    ]))
+    assert len(sway) == 1 and sway[0].name == "eDP-1" and sway[0].width_pt == 1440.0
+
+    wlr = parse_wlr_randr(json.dumps([
+        {"name": "DP-1", "enabled": True, "position": {"x": 0, "y": 0}, "scale": 1.5, "transform": "normal",
+         "modes": [{"width": 3840, "height": 2160, "current": True}]},
+    ]))
+    assert len(wlr) == 1 and wlr[0].width_pt == 2560.0 and wlr[0].height_pt == 1440.0
+
+    xr = parse_xrandr("Screen 0:\nDP-1 connected primary 2560x1440+0+0\nDP-2 connected 1920x1080+2560+0\n")
+    assert len(xr) == 2 and xr[0].name == "DP-1" and xr[1].x == 2560.0
+
+
+def test_all_freefall_keys_mapped_to_linux_evdev():
+    for key in KEY_CODES:
+        assert key in LINUX_KEY_NAMES
+        code = linux_keycode(key)
+        assert isinstance(code, int) and code > 0
+
+
+def test_linux_backend_dispatches_events_without_hardware(monkeypatch):
+    calls: list[tuple] = []
+    b = LinuxBackend(use_uinput=False)
+    monkeypatch.setattr(b, "_move_cursor", lambda x, y: calls.append(("move", x, y)))
+    monkeypatch.setattr(b, "_emit_button", lambda btn, down: calls.append(("btn", btn, down)))
+    monkeypatch.setattr(b, "_emit_scroll", lambda dx, dy: calls.append(("scroll", dx, dy)))
+    monkeypatch.setattr(b, "_emit_key", lambda k, down: calls.append(("key", k, down)))
+    monkeypatch.setattr(b, "_type_text", lambda t: calls.append(("type", t)))
+
+    b.post(OSEvent("mouse_move", 100.0, 200.0))
+    b.post(OSEvent("mouse_down", 100.0, 200.0, button="left"))
+    b.post(OSEvent("mouse_up", 100.0, 200.0, button="left"))
+    b.post(OSEvent("scroll", 100.0, 200.0, dx=0, dy=-3))
+    b.post(OSEvent("key_down", key="control"))
+    b.post(OSEvent("key_down", key="c"))
+    b.post(OSEvent("key_up", key="c"))
+    b.post(OSEvent("key_up", key="control"))
+    b.post(OSEvent("unicode", text="hello"))
+
+    assert calls == [
+        ("move", 100.0, 200.0),
+        ("move", 100.0, 200.0),
+        ("btn", "left", True),
+        ("move", 100.0, 200.0),
+        ("btn", "left", False),
+        ("move", 100.0, 200.0),
+        ("scroll", 0, -3),
+        ("key", "control", True),
+        ("key", "c", True),
+        ("key", "c", False),
+        ("key", "control", False),
+        ("type", "hello"),
+    ]
+
+
+def test_monitor_skips_virtual_devices_and_handles_esc_double():
+    ks = KillSwitch()
+    killed = []
+    mon = UserInputMonitor(ks, on_kill=lambda: killed.append(True))
+    assert mon._is_virtual_device("freefall-virtual-input")
+    assert mon._is_virtual_device("ydotoold virtual device")
+    assert not mon._is_virtual_device("BY Tech Gaming Keyboard")
+
+    mon.handle("key_down", ESC_KEYCODE, tagged=False, now=1.0)
+    assert not killed
+    mon.handle("key_down", ESC_KEYCODE, tagged=False, now=1.4)
+    assert killed == [True]
+
+
+def test_local_commands_dry_run_and_live_mock():
+    dry = DryRunBackend()
+    r = try_local_command("scroll down 200", dry, dry_run=True)
+    assert r.matched and r.dry_run and not dry.posted
+
+    r2 = try_local_command("copy", dry, dry_run=False)
+    assert r2.matched and any(e.kind == "key_down" and e.key == "c" for e in dry.posted)
+
+    dry2 = DryRunBackend()
+    r3 = try_local_command("type Hello Linux", dry2, dry_run=False)
+    assert r3.matched and dry2.posted == [OSEvent("unicode", text="Hello Linux")]
+
+    r4 = try_local_command("find the unread emails from Alex and summarize them", dry2, dry_run=False)
+    assert not r4.matched
+
+
+def test_stt_auto_and_gemini_resolution(monkeypatch):
+    for k in ("OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "MISTRAL_API_KEY", "GROQ_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gem")
+    cfg = Config()
+    assert resolve_auto_stt(cfg).startswith("gemini:")
+    stt = make_stt("auto", cfg)
+    assert isinstance(stt, GeminiTranscription)
+
+
+def test_pcm_rms_and_ipc_roundtrip(tmp_path, monkeypatch):
+    assert pcm_rms(b"\x00\x00" * 100) == 0.0
+    assert pcm_rms((b"\x00\x20") * 100) > 0.4
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    received = []
+    srv = IPCServer(lambda req: (received.append(req), {"ok": True, "echo": req.get("action")})[1])
+    srv.start()
+    try:
+        time.sleep(0.05)
+        res = send_ctl("voice")
+        assert res["ok"] is True and res["echo"] == "voice"
+        assert received == [{"action": "voice"}]
+    finally:
+        srv.stop()
