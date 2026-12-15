@@ -167,6 +167,7 @@ def default_ui_prefs() -> dict[str, Any]:
         "continuous_voice": True,
         "local_commands": True,
         "hide_while_driving": True,
+        "show_overlay": False,
     }
 
 

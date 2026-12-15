@@ -244,9 +244,13 @@ class SettingsDialog(QDialog):
         self.decider_cb.setCurrentText(self.prefs.get("decider", "local"))
         form.addRow("Safety decider:", self.decider_cb)
 
-        self.hide_drive_chk = QCheckBox("Hide bar & refocus target app while acting in Drive mode (recommended)")
+        self.hide_drive_chk = QCheckBox("Hide bar while acting in Drive mode (only when floating)")
         self.hide_drive_chk.setChecked(bool(self.prefs.get("hide_while_driving", True)))
         form.addRow(self.hide_drive_chk)
+
+        self.overlay_chk = QCheckBox("Show visual target overlay in Dry-run (needs float window rule on Hyprland)")
+        self.overlay_chk.setChecked(bool(self.prefs.get("show_overlay", False)))
+        form.addRow(self.overlay_chk)
 
         self.continuous_chk = QCheckBox("Hands-free continuous listening (keep mic on between commands)")
         self.continuous_chk.setChecked(bool(self.prefs.get("continuous_voice", True)))
@@ -333,6 +337,7 @@ class SettingsDialog(QDialog):
         self.prefs["stt"] = self.stt_cb.currentText().strip()
         self.prefs["decider"] = self.decider_cb.currentText().strip()
         self.prefs["hide_while_driving"] = self.hide_drive_chk.isChecked()
+        self.prefs["show_overlay"] = self.overlay_chk.isChecked()
         self.prefs["continuous_voice"] = self.continuous_chk.isChecked()
         self.prefs["local_commands"] = self.local_chk.isChecked()
         self.prefs["speak_replies"] = self.speak_chk.isChecked()

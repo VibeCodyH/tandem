@@ -21,7 +21,7 @@ from ..audio.vad import EnergyVAD
 from ..brain import Brain, BrainConfig
 from ..capture.backends import make_backend
 from ..capture.capturer import Capturer
-from ..capture.displays import cursor_position, focus_last_window, pick_display
+from ..capture.displays import cursor_position, focus_last_window, is_freefall_window_floating, pick_display
 from ..capture.gate import ChangeGate
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
@@ -257,11 +257,13 @@ class FreefallEngine(QObject):
         live_mode = self.prefs.get("mode", "dry-run") == "drive"
         dry_run = not live_mode
 
-        # Step the bar out of the way and restore focus to target app before acting/capturing
+        # Step the bar out of the way ONLY if it is floating (never hide/show a
+        # tiled window on Hyprland, or every window on the workspace shifts!).
         hid_bar = False
         if live_mode and self.prefs.get("hide_while_driving", True):
-            self.task_driving.emit(True)
-            hid_bar = True
+            if is_freefall_window_floating():
+                self.task_driving.emit(True)
+                hid_bar = True
             focus_last_window()
             await asyncio.sleep(0.14)
 
@@ -337,9 +339,10 @@ class FreefallEngine(QObject):
             exec_backend = self._get_live_backend() if live_mode else DryRunBackend()
 
             def on_target(gx: float, gy: float, raw: str, is_live: bool) -> None:
-                color = "#22c55e" if is_live else "#38bdf8"
-                tag = raw if is_live else f"[dry] {raw}"
-                self.overlay_target.emit(gx, gy, tag, color)
+                # Never pop up an overlay window in Drive mode (it can retile
+                # windows on Hyprland and throw off click coordinates!).
+                if not is_live and self.prefs.get("show_overlay", False):
+                    self.overlay_target.emit(gx, gy, f"[dry] {raw}", "#38bdf8")
                 self.state_changed.emit("Working")
 
             executor = _OverlayExecutor(exec_backend, clock, self._killswitch, live=live_mode, on_target=on_target)
@@ -592,7 +595,8 @@ class FreefallEngine(QObject):
                     exec_backend = engine._get_live_backend() if live_mode else DryRunBackend()
 
                     def on_target(gx: float, gy: float, raw: str, is_live: bool) -> None:
-                        engine.overlay_target.emit(gx, gy, raw if is_live else f"[dry] {raw}", "#22c55e" if is_live else "#38bdf8")
+                        if not is_live and engine.prefs.get("show_overlay", False):
+                            engine.overlay_target.emit(gx, gy, f"[dry] {raw}", "#38bdf8")
 
                     ex = _OverlayExecutor(exec_backend, clock, engine._killswitch, live=live_mode, on_target=on_target)
                     decider = get_decider("local", cfg)

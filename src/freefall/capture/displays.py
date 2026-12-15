@@ -278,6 +278,22 @@ def display_at(x: float, y: float, displays: list[DisplayGeometry] | None = None
     return None
 
 
+def is_freefall_window_floating() -> bool:
+    """True if the Freefall bar is floating (safe to hide/show without retiling)."""
+    if not (os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl")):
+        return True
+    raw = _run_text(["hyprctl", "-j", "clients"])
+    if not raw:
+        return False
+    try:
+        for c in json.loads(raw):
+            if str(c.get("class", "")).lower() == "freefall" or str(c.get("title", "")) == "Freefall":
+                return bool(c.get("floating", False))
+    except Exception:
+        return False
+    return False
+
+
 def focus_last_window() -> None:
     """Return focus to the previous non-Freefall window on Hyprland."""
     if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
