@@ -162,7 +162,7 @@ def default_ui_prefs() -> dict[str, Any]:
         "decider": "local",
         "stt": "auto",
         "mode": "dry-run",  # "dry-run" | "drive"
-        "display": 0,  # 0 = active window / cursor display
+        "display": -1,  # -1 = all displays combined, 0 = active window/cursor, 1..N = specific display
         "speak_replies": False,
         "continuous_voice": True,
         "local_commands": True,

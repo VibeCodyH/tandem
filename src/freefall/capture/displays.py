@@ -326,11 +326,36 @@ def active_window_display(displays: list[DisplayGeometry] | None = None) -> Disp
     return None
 
 
+def combined_display(displays: list[DisplayGeometry] | None = None) -> DisplayGeometry:
+    """Virtual bounding box spanning all active displays (for multi-monitor capture)."""
+    ds = displays or list_displays()
+    if not ds:
+        raise RuntimeError("no active display: check your display server (Hyprland/Wayland/X11) and retry")
+    if len(ds) == 1:
+        return ds[0]
+    min_x = min(d.x for d in ds)
+    min_y = min(d.y for d in ds)
+    max_x = max(d.x + d.width_pt for d in ds)
+    max_y = max(d.y + d.height_pt for d in ds)
+    return DisplayGeometry(
+        display_id=-1,
+        x=min_x,
+        y=min_y,
+        width_pt=max_x - min_x,
+        height_pt=max_y - min_y,
+        scale=1.0,
+        is_main=True,
+        name="ALL",
+    )
+
+
 def pick_display(index: int = 0) -> DisplayGeometry:
-    """index 0 = active window's display or display under cursor; 1..N = sorted list (main first)."""
+    """index -1 = all displays combined; 0 = active window/cursor display; 1..N = Nth display."""
     displays = list_displays()
     if not displays:
         raise RuntimeError("no active display: check your display server (Hyprland/Wayland/X11) and retry")
+    if index < 0:
+        return combined_display(displays)
     if index > 0:
         return displays[min(index, len(displays)) - 1]
     win_d = active_window_display(displays)

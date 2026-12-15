@@ -449,11 +449,15 @@ class FreefallWindow(QWidget):
 
         # Display selector
         self.display_cb = QComboBox()
-        self.display_cb.addItem("Auto (cursor)", 0)
-        for i, d in enumerate(list_displays(), 1):
+        displays = list_displays()
+        if len(displays) > 1:
+            names = " + ".join(d.name or f"#{d.display_id}" for d in displays)
+            self.display_cb.addItem(f"All Displays ({names})", -1)
+        self.display_cb.addItem("Auto (active monitor)", 0)
+        for i, d in enumerate(displays, 1):
             label = f"{d.name or f'Display {i}'} ({d.width_pt:.0f}x{d.height_pt:.0f})"
             self.display_cb.addItem(label, i)
-        idx = self.display_cb.findData(int(self.prefs.get("display", 0)))
+        idx = self.display_cb.findData(int(self.prefs.get("display", -1 if len(displays) > 1 else 0)))
         if idx >= 0:
             self.display_cb.setCurrentIndex(idx)
         self.display_cb.currentIndexChanged.connect(self._on_display_changed)
@@ -600,7 +604,8 @@ class FreefallWindow(QWidget):
             btn.style().polish(btn)
 
     def _on_display_changed(self) -> None:
-        val = int(self.display_cb.currentData() or 0)
+        data = self.display_cb.currentData()
+        val = int(data) if data is not None else 0
         self.prefs["display"] = val
         save_ui_prefs(self.prefs)
         self.engine.update_prefs(self.prefs)

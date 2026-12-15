@@ -43,7 +43,11 @@ class GrimBackend:
         cmd = ["grim"]
         if self.shows_cursor:
             cmd.append("-c")
-        if display.name:
+        if display.name == "ALL":
+            # Capture the full multi-monitor virtual desktop; give it extra
+            # horizontal resolution so each monitor stays crisp and readable.
+            max_edge = max(max_edge, 2048)
+        elif display.name:
             cmd.extend(["-o", display.name])
         else:
             cmd.extend(["-g", f"{int(display.x)},{int(display.y)} {int(display.width_pt)}x{int(display.height_pt)}"])

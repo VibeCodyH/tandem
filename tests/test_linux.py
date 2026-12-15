@@ -255,5 +255,25 @@ def test_openai_responses_uses_low_reasoning_and_safe_token_floor():
     assert not _supports_reasoning("gpt-4.1")
 
 
+def test_combined_all_displays_mapping():
+    from freefall.act.mapping import Mapping
+    from freefall.capture.displays import combined_display
+    from freefall.types import DisplayGeometry, Frame
+
+    d1 = DisplayGeometry(0, 0, 0, 2560, 1440, 1.0, False, name="DP-2")
+    d2 = DisplayGeometry(1, 2560, 0, 2560, 1440, 1.0, True, name="DP-3")
+    combo = combined_display([d1, d2])
+    assert combo.name == "ALL"
+    assert (combo.x, combo.y, combo.width_pt, combo.height_pt) == (0.0, 0.0, 5120.0, 1440.0)
+
+    # Frame downscaled to 2048x576 maps left half -> DP-2 and right half -> DP-3
+    m = Mapping.for_frame(Frame(b"x", 2048, 576, 0.0, display=combo))
+    gx1, gy1 = m.to_global(512, 288)
+    gx2, gy2 = m.to_global(1536, 288)
+    assert 1270 <= gx1 <= 1290 and 715 <= gy1 <= 725  # center of DP-2
+    assert 3830 <= gx2 <= 3850 and 715 <= gy2 <= 725  # center of DP-3
+
+
+
 
 
