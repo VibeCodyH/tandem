@@ -1,9 +1,8 @@
 """Tandem Linux Desktop App (Qt6).
 
-A frosted liquid-glass hovering pill with 60fps animated status visuals
-(reactive equalizer while listening, orbital aurora ring while thinking,
-sonar pulse while acting), inline state chip, vector Mic & Stop buttons,
-and automatic parking in the system tray when idle.
+A sleek floating animated Tandem mascot orb hovering above a compact frosted
+liquid-glass control pill (Mic, live status / click-to-type input, Stop, Anchor),
+with settings, model switching, and mode toggles tucked cleanly in the system tray.
 """
 from __future__ import annotations
 
@@ -20,6 +19,7 @@ from ..config import load_config
 from ..providers.discovery import CURATED_LIVE_MODELS, CURATED_PLANNER_MODELS
 from .engine import TandemEngine
 from .ipc import IPCServer
+from .mascot import TandemMascotOrb
 from .overlay import CompanionOverlay
 from .qt import (
     QAction,
@@ -43,6 +43,7 @@ from .qt import (
     QPixmap,
     QPlainTextEdit,
     QPushButton,
+    QRadialGradient,
     QRectF,
     QSystemTrayIcon,
     Qt,
@@ -97,29 +98,33 @@ QLineEdit#PillInput {
     color: #f8fafc;
     font-family: Inter, "Noto Sans", sans-serif;
     font-size: 14px;
-    font-weight: 500;
+    font-weight: 600;
     selection-background-color: rgba(56, 189, 248, 120);
 }
 QLabel#SubStatus {
-    color: rgba(203, 213, 225, 215);
+    background-color: rgba(12, 18, 30, 215);
+    border: 1px solid rgba(255, 255, 255, 34);
+    border-radius: 10px;
+    color: rgba(226, 232, 240, 235);
     font-family: Inter, "Noto Sans", sans-serif;
     font-size: 11px;
-    padding-left: 42px;
+    font-weight: 500;
+    padding: 3px 10px;
 }
 QFrame#ConfirmPill {
-    background-color: rgba(120, 53, 15, 200);
-    border: 1px solid rgba(251, 191, 36, 180);
+    background-color: rgba(120, 53, 15, 225);
+    border: 1px solid rgba(251, 191, 36, 190);
     border-radius: 14px;
 }
 QFrame#ConfirmPill QLabel {
     color: #fef3c7;
-    font-size: 12px;
+    font-size: 11px;
 }
 QFrame#ConfirmPill QPushButton {
     background-color: rgba(255, 255, 255, 26);
     border: 1px solid rgba(255, 255, 255, 50);
     border-radius: 9px;
-    padding: 4px 10px;
+    padding: 3px 9px;
     color: #ffffff;
     font-size: 11px;
     font-weight: 600;
@@ -660,9 +665,16 @@ class SettingsDialog(QDialog):
 
 
 class TandemWindow(QWidget):
-    """Frosted liquid-glass hovering pill with 60fps animated status indicators."""
+    """Floating animated Tandem mascot orb hovering above a sleek compact glass pill."""
 
     _ipc_signal = Signal(str, dict)
+
+    # Compact floating layout geometry (window has transparent padding for soft shadows & orb glow)
+    _WIN_W = 312
+    _PILL_X = 14
+    _PILL_Y = 86
+    _PILL_W = 284
+    _PILL_H = 48
 
     def __init__(self) -> None:
         super().__init__()
@@ -700,7 +712,7 @@ class TandemWindow(QWidget):
         self._update_pill_size()
         self._position_top_center()
 
-        # 60 FPS smooth animation loop for glass aurora border + status glyph
+        # 60 FPS smooth animation loop for mascot character + halo + glass aura
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(16)
         self._anim_timer.timeout.connect(self._tick_anim)
@@ -729,59 +741,54 @@ class TandemWindow(QWidget):
         self._idle_timer.timeout.connect(self._auto_hide_if_idle)
 
     def _build_ui(self) -> None:
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 12, 12, 12)
-        lay.setSpacing(6)
+        # Compact pill control row positioned inside the lower capsule (`_PILL_Y`)
+        self._pill_bar = QWidget(self)
+        self._pill_bar.setGeometry(self._PILL_X, self._PILL_Y, self._PILL_W, self._PILL_H)
+        self._pill_bar.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
-        row = QHBoxLayout()
-        row.setSpacing(8)
+        row = QHBoxLayout(self._pill_bar)
+        row.setContentsMargins(8, 6, 8, 6)
+        row.setSpacing(6)
 
-        self.glyph = StatusGlyph()
-        row.addWidget(self.glyph)
-
-        self.input_edit = QLineEdit()
-        self.input_edit.setObjectName("PillInput")
-        self.input_edit.setPlaceholderText("Ask Tandem anything...")
-        self.input_edit.returnPressed.connect(self._submit_text)
-        self.input_edit.textEdited.connect(lambda _: self._bump_idle_timer())
-        row.addWidget(self.input_edit, stretch=1)
-
-        self.state_chip = StateChip()
-        row.addWidget(self.state_chip)
-
-        self.mic_btn = CircleIconButton("mic", size=36)
+        self.mic_btn = CircleIconButton("mic", size=34)
         self.mic_btn.setToolTip("Talk (Alt + Space)")
         self.mic_btn.clicked.connect(lambda: self.engine.toggle_voice())
         row.addWidget(self.mic_btn)
 
-        self.stop_btn = CircleIconButton("stop", size=36)
+        self.input_edit = QLineEdit()
+        self.input_edit.setObjectName("PillInput")
+        self.input_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pal = self.input_edit.palette()
+        pal.setColor(pal.ColorRole.PlaceholderText, QColor("#e2e8f0"))
+        self.input_edit.setPalette(pal)
+        self.input_edit.setPlaceholderText("Ready")
+        self.input_edit.returnPressed.connect(self._submit_text)
+        self.input_edit.textEdited.connect(lambda _: self._bump_idle_timer())
+        row.addWidget(self.input_edit, stretch=1)
+
+        self.stop_btn = CircleIconButton("stop", size=34)
         self.stop_btn.setToolTip("Stop (Esc twice anywhere)")
         self.stop_btn.clicked.connect(self._on_stop_clicked)
         row.addWidget(self.stop_btn)
 
-        self.anchor_btn = CircleIconButton("anchor", size=32)
+        self.anchor_btn = CircleIconButton("anchor", size=26)
         self.anchor_btn.set_active(bool(self.prefs.get("anchor_enabled", False)))
         self._refresh_anchor_tooltip()
         self.anchor_btn.clicked.connect(self._toggle_anchor)
         row.addWidget(self.anchor_btn)
 
-        self.more_btn = CircleIconButton("more", size=28)
-        self.more_btn.setToolTip("Model, Mode & Settings")
-        self.more_btn.clicked.connect(self._show_more_menu)
-        row.addWidget(self.more_btn)
-
-        lay.addLayout(row)
-
-        self.sub_lbl = QLabel("")
+        # Optional compact toast status label tucked cleanly beneath the pill
+        self.sub_lbl = QLabel("", self)
         self.sub_lbl.setObjectName("SubStatus")
+        self.sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.sub_lbl.hide()
-        lay.addWidget(self.sub_lbl)
 
-        self.confirm_frame = QFrame()
+        # Optional safety confirmation pill beneath the bar
+        self.confirm_frame = QFrame(self)
         self.confirm_frame.setObjectName("ConfirmPill")
         c_lay = QHBoxLayout(self.confirm_frame)
         c_lay.setContentsMargins(10, 6, 10, 6)
-        c_lay.setSpacing(8)
+        c_lay.setSpacing(6)
         self.confirm_lbl = QLabel("")
         self.confirm_lbl.setWordWrap(True)
         c_lay.addWidget(self.confirm_lbl, stretch=1)
@@ -792,7 +799,12 @@ class TandemWindow(QWidget):
         c_lay.addWidget(cancel_btn)
         c_lay.addWidget(ok_btn)
         self.confirm_frame.hide()
-        lay.addWidget(self.confirm_frame)
+
+        # Floating animated Tandem Mascot Orb overlapping the top center of the pill!
+        self.orb = TandemMascotOrb(self)
+        self.orb.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.orb.move((self._WIN_W - self.orb.width()) // 2, 0)
+        self.orb.raise_()
 
     def _tick_anim(self) -> None:
         if not self.isVisible():
@@ -801,9 +813,11 @@ class TandemWindow(QWidget):
         dt = min(0.05, max(0.004, now - self._anim_last_t))
         self._anim_last_t = now
         self._anim_phase = (self._anim_phase + dt) % 1000.0
-        self.glyph.step(dt)
-        if self._current_state in ("Thinking", "Working"):
-            self.state_chip.set_badge(self._current_state, dots=int(self._anim_phase * 2.5))
+        self.orb.step(dt)
+        if self._current_state in ("Thinking", "Working") and not self.input_edit.text():
+            dots = "." * (int(self._anim_phase * 2.4) % 4)
+            base = "Thinking" if self._current_state == "Thinking" else "Working"
+            self.input_edit.setPlaceholderText(f"{base}{dots}")
         if self._current_state in ("Listening", "Thinking", "Working"):
             self.update()
 
@@ -811,103 +825,105 @@ class TandemWindow(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        w, h = float(self.width()), float(self.height())
-        radius = min(20.0, h / 2.0)
-        rect = QRectF(1.2, 1.2, w - 2.4, h - 2.4)
+        px = float(self._PILL_X)
+        py = float(self._PILL_Y)
+        pw = float(self._PILL_W)
+        ph = float(self._PILL_H)
+        radius = ph / 2.0
+        rect = QRectF(px, py, pw, ph)
+
+        # 1. Soft multi-layered floating drop shadow under the compact pill
+        p.setPen(Qt.PenStyle.NoPen)
+        for spread, y_off, alpha in ((10.0, 5.0, 38), (6.0, 3.0, 62), (2.5, 1.5, 88)):
+            p.setBrush(QColor(2, 6, 16, alpha))
+            s_rect = QRectF(px - spread * 0.5, py + y_off - spread * 0.25, pw + spread, ph + spread * 0.65)
+            p.drawRoundedRect(s_rect, radius + spread * 0.3, radius + spread * 0.3)
 
         clip = QPainterPath()
         clip.addRoundedRect(rect, radius, radius)
 
-        # 1. Translucent liquid frosted glass fill (lets Hyprland backdrop blur shine through!)
-        bg_grad = QLinearGradient(0, 0, 0, h)
-        bg_grad.setColorAt(0.0, QColor(28, 36, 54, 182))
-        bg_grad.setColorAt(0.45, QColor(16, 22, 34, 198))
-        bg_grad.setColorAt(1.0, QColor(10, 14, 24, 212))
+        # 2. Translucent obsidian liquid-glass capsule fill
+        bg_grad = QLinearGradient(px, py, px, py + ph)
+        bg_grad.setColorAt(0.0, QColor(32, 42, 60, 232))
+        bg_grad.setColorAt(0.48, QColor(15, 22, 35, 240))
+        bg_grad.setColorAt(1.0, QColor(9, 13, 24, 246))
         p.fillPath(clip, bg_grad)
 
-        # 2. Subtle top specular glass reflection sheen
+        # 3. Specular top sheen + soft emerald/state glow reflecting down from the floating orb
         p.save()
         p.setClipPath(clip)
-        sheen = QLinearGradient(0, 0, 0, h * 0.48)
-        sheen.setColorAt(0.0, QColor(255, 255, 255, 26))
+        sheen = QLinearGradient(px, py, px, py + ph * 0.52)
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 34))
         sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-        p.fillRect(QRectF(0, 0, w, h * 0.48), sheen)
+        p.fillRect(QRectF(px, py, pw, ph * 0.52), sheen)
 
-        # Subtle colored aurora tint inside the left edge when active
-        if self._current_state in ("Listening", "Thinking", "Working", "Done", "Error"):
-            tint_c = QColor(STATE_COLORS.get(self._current_state, "#38bdf8"))
-            left_glow = QLinearGradient(0, 0, 180, 0)
-            left_glow.setColorAt(0.0, QColor(tint_c.red(), tint_c.green(), tint_c.blue(), 42))
-            left_glow.setColorAt(1.0, QColor(tint_c.red(), tint_c.green(), tint_c.blue(), 0))
-            p.fillRect(QRectF(0, 0, 180, h), left_glow)
+        orb_tint = QColor(STATE_COLORS.get(self._current_state, "#22c55e"))
+        if self._current_state == "Idle":
+            orb_tint = QColor("#22c55e")
+        top_reflect = QRadialGradient(px + pw / 2.0, py - 2.0, pw * 0.42)
+        top_reflect.setColorAt(0.0, QColor(orb_tint.red(), orb_tint.green(), orb_tint.blue(), 82 if self._current_state != "Idle" else 34))
+        top_reflect.setColorAt(0.55, QColor(orb_tint.red(), orb_tint.green(), orb_tint.blue(), 28 if self._current_state != "Idle" else 10))
+        top_reflect.setColorAt(1.0, QColor(orb_tint.red(), orb_tint.green(), orb_tint.blue(), 0))
+        p.fillRect(rect, top_reflect)
         p.restore()
 
-        # 3. Animated liquid-glass border (orbital aurora when thinking/acting, specular rim when idle)
+        # 4. Crisp animated glass border around the compact capsule
         if self._current_state == "Thinking":
-            conic = QConicalGradient(w / 2.0, h / 2.0, (-self._anim_phase * 140.0) % 360.0)
+            conic = QConicalGradient(px + pw / 2.0, py + ph / 2.0, (-self._anim_phase * 150.0) % 360.0)
             conic.setColorAt(0.0, QColor(192, 132, 252, 235))
-            conic.setColorAt(0.25, QColor(56, 189, 248, 225))
-            conic.setColorAt(0.55, QColor(255, 255, 255, 42))
+            conic.setColorAt(0.28, QColor(56, 189, 248, 225))
+            conic.setColorAt(0.58, QColor(255, 255, 255, 48))
             conic.setColorAt(1.0, QColor(192, 132, 252, 235))
-            p.setPen(QPen(conic, 1.8))
+            p.setPen(QPen(conic, 1.7))
         elif self._current_state == "Working":
-            conic = QConicalGradient(w / 2.0, h / 2.0, (-self._anim_phase * 180.0) % 360.0)
-            conic.setColorAt(0.0, QColor(56, 189, 248, 235))
-            conic.setColorAt(0.3, QColor(129, 140, 248, 200))
-            conic.setColorAt(0.65, QColor(255, 255, 255, 38))
-            conic.setColorAt(1.0, QColor(56, 189, 248, 235))
-            p.setPen(QPen(conic, 1.8))
+            conic = QConicalGradient(px + pw / 2.0, py + ph / 2.0, (-self._anim_phase * 190.0) % 360.0)
+            conic.setColorAt(0.0, QColor(74, 222, 128, 235))
+            conic.setColorAt(0.32, QColor(56, 189, 248, 225))
+            conic.setColorAt(0.66, QColor(255, 255, 255, 44))
+            conic.setColorAt(1.0, QColor(74, 222, 128, 235))
+            p.setPen(QPen(conic, 1.7))
         elif self._current_state == "Listening":
-            pulse = 0.65 + 0.35 * math.sin(self._anim_phase * 3.8)
-            rim = QLinearGradient(0, 0, w, 0)
-            rim.setColorAt(0.0, QColor(34, 197, 94, int(190 * pulse)))
-            rim.setColorAt(0.5, QColor(45, 212, 191, int(135 * pulse)))
-            rim.setColorAt(1.0, QColor(34, 197, 94, int(170 * pulse)))
-            p.setPen(QPen(rim, 1.5))
+            pulse = 0.68 + 0.32 * math.sin(self._anim_phase * 4.0)
+            rim = QLinearGradient(px, py, px + pw, py)
+            rim.setColorAt(0.0, QColor(52, 211, 153, int(205 * pulse)))
+            rim.setColorAt(0.5, QColor(56, 189, 248, int(215 * pulse)))
+            rim.setColorAt(1.0, QColor(52, 211, 153, int(205 * pulse)))
+            p.setPen(QPen(rim, 1.6))
         elif self._current_state == "Error":
-            p.setPen(QPen(QColor(248, 113, 113, 190), 1.5))
+            p.setPen(QPen(QColor(248, 113, 113, 200), 1.5))
         else:
-            rim = QLinearGradient(0, 0, 0, h)
-            rim.setColorAt(0.0, QColor(255, 255, 255, 78))
-            rim.setColorAt(0.5, QColor(255, 255, 255, 28))
-            rim.setColorAt(1.0, QColor(255, 255, 255, 18))
+            rim = QLinearGradient(px, py, px, py + ph)
+            rim.setColorAt(0.0, QColor(255, 255, 255, 92))
+            rim.setColorAt(0.5, QColor(148, 163, 184, 42))
+            rim.setColorAt(1.0, QColor(255, 255, 255, 24))
             p.setPen(QPen(rim, 1.2))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRoundedRect(rect, radius, radius)
 
-        # 4. Subtle bottom light ribbon while listening or thinking
+        # 5. Subtle bottom voice/activity light ribbon inside capsule
         if self._current_state == "Listening" and self._mic_level > 0.01:
-            bar_w = max(30.0, min(w - 72.0, (w - 72.0) * min(1.0, self._mic_level * 3.2)))
-            bar_x = (w - bar_w) / 2.0
+            bar_w = max(24.0, min(pw - 86.0, (pw - 86.0) * min(1.0, self._mic_level * 3.0)))
+            bar_x = px + (pw - bar_w) / 2.0
             rib = QLinearGradient(bar_x, 0, bar_x + bar_w, 0)
-            rib.setColorAt(0.0, QColor(34, 197, 94, 0))
-            rib.setColorAt(0.5, QColor(52, 211, 153, 215))
-            rib.setColorAt(1.0, QColor(34, 211, 238, 0))
+            rib.setColorAt(0.0, QColor(52, 211, 153, 0))
+            rib.setColorAt(0.5, QColor(103, 232, 249, 225))
+            rib.setColorAt(1.0, QColor(52, 211, 153, 0))
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(rib)
-            p.drawRoundedRect(QRectF(bar_x, h - 4.0, bar_w, 2.2), 1.1, 1.1)
-        elif self._current_state in ("Thinking", "Working"):
-            sweep_w = 130.0
-            span = w - 72.0 - sweep_w
-            pos = 36.0 + (0.5 + 0.5 * math.sin(self._anim_phase * 2.6)) * max(1.0, span)
-            c1 = QColor(192, 132, 252, 220) if self._current_state == "Thinking" else QColor(56, 189, 248, 220)
-            rib = QLinearGradient(pos, 0, pos + sweep_w, 0)
-            rib.setColorAt(0.0, QColor(c1.red(), c1.green(), c1.blue(), 0))
-            rib.setColorAt(0.5, c1)
-            rib.setColorAt(1.0, QColor(c1.red(), c1.green(), c1.blue(), 0))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(rib)
-            p.drawRoundedRect(QRectF(pos, h - 4.0, sweep_w, 2.2), 1.1, 1.1)
+            p.drawRoundedRect(QRectF(bar_x, py + ph - 3.6, bar_w, 2.2), 1.1, 1.1)
 
         p.end()
 
     def _update_pill_size(self) -> None:
-        h = 62
+        y = self._PILL_Y + self._PILL_H + 6
         if self.sub_lbl.isVisible():
-            h += 22
+            self.sub_lbl.setGeometry(self._PILL_X + 10, y, self._PILL_W - 20, 24)
+            y += 28
         if self.confirm_frame.isVisible():
-            h += 48
-        self.setFixedSize(596, h)
+            self.confirm_frame.setGeometry(self._PILL_X, y, self._PILL_W, 46)
+            y += 50
+        self.setFixedSize(self._WIN_W, max(self._PILL_Y + self._PILL_H + 12, y + 6))
+        self.orb.raise_()
         self.update()
 
     def _connect_signals(self) -> None:
@@ -926,71 +942,80 @@ class TandemWindow(QWidget):
 
     def _setup_tray(self) -> None:
         self.tray = QSystemTrayIcon(_make_tray_icon(None), self)
-        menu = QMenu()
-        a_talk = QAction("Talk (Alt + Space)", self)
-        a_talk.triggered.connect(lambda: self._summon_and_talk("voice"))
-        a_show = QAction("Show / Hide Pill", self)
-        a_show.triggered.connect(self._toggle_visible)
-        a_live = QAction("Toggle Live Realtime Mode", self)
-        a_live.triggered.connect(lambda: self._summon_and_talk("live"))
-        a_stop = QAction("Stop", self)
-        a_stop.triggered.connect(self._on_stop_clicked)
-        a_settings = QAction("Settings...", self)
-        a_settings.triggered.connect(self._open_settings)
-        a_quit = QAction("Quit Tandem", self)
-        a_quit.triggered.connect(self._quit_app)
-        for act in (a_talk, a_show, a_live, a_stop, a_settings, a_quit):
-            menu.addAction(act)
-        self.tray.setContextMenu(menu)
+        self._tray_menu = QMenu()
+        self._rebuild_tray_menu()
+        self.tray.setContextMenu(self._tray_menu)
         self.tray.setToolTip("Tandem — Alt+Space to talk")
         self.tray.activated.connect(lambda reason: self._toggle_visible() if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
         self.tray.show()
 
-    def _show_more_menu(self) -> None:
-        self._idle_timer.stop()
-        menu = QMenu(self)
+    def _rebuild_tray_menu(self) -> None:
+        menu = self._tray_menu
+        menu.clear()
+
+        a_talk = QAction("Talk (Alt + Space)", self)
+        a_talk.triggered.connect(lambda: self._summon_and_talk("voice"))
+        menu.addAction(a_talk)
+
+        a_show = QAction("Show / Hide Tandem", self)
+        a_show.triggered.connect(self._toggle_visible)
+        menu.addAction(a_show)
+
+        a_live = QAction("Live Realtime Mode" + (" ✓" if self.engine._live_on else ""), self)
+        a_live.triggered.connect(lambda: self._summon_and_talk("live"))
+        menu.addAction(a_live)
+
+        anchored = bool(self.prefs.get("anchor_enabled", False))
+        a_anchor = QAction("Anchored Position ✓ (click to unanchor)" if anchored else "Anchor Current Spot", self)
+        a_anchor.triggered.connect(self._toggle_anchor)
+        menu.addAction(a_anchor)
+
+        menu.addSeparator()
+
         mode = self.prefs.get("mode", "drive")
         a_mode = QAction(f"Mode: {'Drive ✓' if mode == 'drive' else 'Dry-run'} (click to switch)", self)
         a_mode.triggered.connect(lambda: self._set_mode("dry-run" if mode == "drive" else "drive"))
         menu.addAction(a_mode)
 
-        a_live = QAction("Live Realtime Mode" + (" ✓" if self.engine._live_on else ""), self)
-        a_live.triggered.connect(lambda: self.engine.toggle_live())
-        menu.addAction(a_live)
-
-        menu.addSeparator()
         m_sub = menu.addMenu(f"Model: {self.prefs.get('provider', '')}")
-        for spec in self._planner_models[:12]:
+        for spec in self._planner_models[:16]:
             act = QAction(("✓ " if spec == self.prefs.get("provider") else "   ") + spec, self)
             act.triggered.connect(lambda checked=False, s=spec: self._pick_model(s))
             m_sub.addAction(act)
 
         menu.addSeparator()
+
+        a_stop = QAction("Stop", self)
+        a_stop.triggered.connect(self._on_stop_clicked)
+        menu.addAction(a_stop)
+
         a_settings = QAction("Settings & API Keys...", self)
         a_settings.triggered.connect(self._open_settings)
         menu.addAction(a_settings)
-
-        a_hide = QAction("Hide to Tray", self)
-        a_hide.triggered.connect(self.hide)
-        menu.addAction(a_hide)
 
         a_quit = QAction("Quit Tandem", self)
         a_quit.triggered.connect(self._quit_app)
         menu.addAction(a_quit)
 
-        menu.exec(self.more_btn.mapToGlobal(self.more_btn.rect().bottomLeft()))
+    def _show_more_menu(self, global_pos=None) -> None:
+        self._idle_timer.stop()
+        self._rebuild_tray_menu()
+        target_pos = global_pos if global_pos is not None else self.mapToGlobal(self._pill_bar.geometry().bottomRight())
+        self._tray_menu.exec(target_pos)
         self._bump_idle_timer()
 
     def _pick_model(self, spec: str) -> None:
         self.prefs["provider"] = spec
         save_ui_prefs(self.prefs)
         self.engine.update_prefs(self.prefs)
+        self._rebuild_tray_menu()
         self._set_substatus(f"Model: {spec}")
 
     def _set_mode(self, mode: str) -> None:
         self.prefs["mode"] = mode
         save_ui_prefs(self.prefs)
         self.engine.update_prefs(self.prefs)
+        self._rebuild_tray_menu()
         self._set_substatus("Mode: Drive" if mode == "drive" else "Mode: Dry-run (preview)")
 
     def _refresh_anchor_tooltip(self) -> None:
@@ -1006,6 +1031,7 @@ class TandemWindow(QWidget):
             self.anchor_btn.set_active(False)
             save_ui_prefs(self.prefs)
             self._refresh_anchor_tooltip()
+            self._rebuild_tray_menu()
             self._set_substatus("Unanchored (opens top-center)")
             return
         pos = get_tandem_window_pos()
@@ -1020,6 +1046,7 @@ class TandemWindow(QWidget):
         self.anchor_btn.set_active(True)
         save_ui_prefs(self.prefs)
         self._refresh_anchor_tooltip()
+        self._rebuild_tray_menu()
         self._set_substatus(f"Anchored at ({ax}, {ay})")
 
     def _apply_saved_or_default_position(self) -> None:
@@ -1032,7 +1059,7 @@ class TandemWindow(QWidget):
         try:
             d = pick_display(0)
             tx = int(round(d.x + (d.width_pt - self.width()) / 2.0))
-            ty = int(round(d.y + 28))
+            ty = int(round(d.y + 18))
             if not move_tandem_window(tx, ty):
                 self.move(tx, ty)
             return
@@ -1051,7 +1078,7 @@ class TandemWindow(QWidget):
         screen = QApplication.primaryScreen()
         if screen is not None:
             geo = screen.availableGeometry()
-            self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 28)
+            self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 18)
 
     # ------------------------------------------------------------ UI handlers
     def _submit_text(self) -> None:
@@ -1064,14 +1091,15 @@ class TandemWindow(QWidget):
 
     def _on_stop_clicked(self) -> None:
         self.engine.stop_all()
+        self.input_edit.clear()
         self._clear_substatus()
 
     def _on_mic_level(self, lvl: float) -> None:
         self._mic_level = lvl
-        self.glyph.set_mic(lvl)
+        self.orb.set_mic(lvl)
 
     def _on_transcript(self, text: str) -> None:
-        self.input_edit.setText(text)
+        self.input_edit.clear()
         self._set_substatus(f"Heard: {text}", persist=True)
 
     def _on_log(self, line: str) -> None:
@@ -1080,7 +1108,7 @@ class TandemWindow(QWidget):
             del self._log_history[:-200]
         if line.startswith(("Instant:", "Result (", "Live act:", "Error:", "Live error:", "Tandem:", "cmd ")):
             clean = line.replace("Instant: ", "").replace("Live act: ", "")
-            self._set_substatus(clean[:90], persist=False)
+            self._set_substatus(clean[:46], persist=False)
 
     def _set_substatus(self, text: str, *, persist: bool = False) -> None:
         clean = (text or "").strip()
@@ -1104,20 +1132,21 @@ class TandemWindow(QWidget):
 
     def _on_state(self, state: str) -> None:
         self._current_state = state
-        self.glyph.set_state(state)
-        self.state_chip.set_badge(state, dots=int(self._anim_phase * 2.5))
+        self.orb.set_state(state)
         badge = STATE_COLORS.get(state) if state in ("Listening", "Thinking", "Working", "Error", "Done") else None
         self.tray.setIcon(_make_tray_icon(badge))
         active_job = state in ("Listening", "Thinking", "Working", "Waiting", "Waiting for you")
         self.stop_btn.set_active(active_job)
-        if state == "Listening":
-            self.input_edit.setPlaceholderText("Listening... speak naturally")
-        elif state == "Thinking":
-            self.input_edit.setPlaceholderText("Thinking...")
-        elif state == "Working":
-            self.input_edit.setPlaceholderText("Acting...")
-        else:
-            self.input_edit.setPlaceholderText("Ask Tandem anything...")
+        placeholders = {
+            "Listening": "Listening",
+            "Thinking": "Thinking...",
+            "Working": "Working...",
+            "Waiting": "Confirm",
+            "Waiting for you": "Confirm",
+            "Done": "Done",
+            "Error": "Error",
+        }
+        self.input_edit.setPlaceholderText(placeholders.get(state, "Ready"))
         self.update()
         if state in ("Idle", "Done", "Paused"):
             self._bump_idle_timer()
@@ -1129,17 +1158,18 @@ class TandemWindow(QWidget):
         self.stop_btn.set_active(active or self.engine._live_on)
         if not active:
             self._mic_level = 0.0
-            self.glyph.set_mic(0.0)
+            self.orb.set_mic(0.0)
             self.update()
 
     def _on_live_toggled(self, active: bool) -> None:
         self.mic_btn.set_active(active or self.engine._voice_on)
         self.stop_btn.set_active(active or self.engine._voice_on)
+        self._rebuild_tray_menu()
         if active:
-            self._set_substatus("Live realtime mode active", persist=True)
+            self._set_substatus("Live realtime active", persist=True)
         else:
             self._mic_level = 0.0
-            self.glyph.set_mic(0.0)
+            self.orb.set_mic(0.0)
             self.update()
 
     def _bump_idle_timer(self) -> None:
@@ -1172,6 +1202,7 @@ class TandemWindow(QWidget):
     def _on_models_discovered(self, planner: list[str], live: list[str]) -> None:
         self._planner_models = list(planner)
         self._live_models = list(live)
+        self._rebuild_tray_menu()
         if self._active_settings_dlg is not None:
             self._active_settings_dlg.update_discovered_models(self._planner_models, self._live_models)
 
@@ -1220,6 +1251,7 @@ class TandemWindow(QWidget):
             if dlg.exec() == QDialog.DialogCode.Accepted:
                 self.prefs = dict(dlg.prefs)
                 self.engine.update_prefs(self.prefs)
+                self._rebuild_tray_menu()
                 self._set_substatus(f"Saved: {self.prefs['provider']}")
                 self.engine.fetch_models()
         finally:
@@ -1236,18 +1268,16 @@ class TandemWindow(QWidget):
             self._bump_idle_timer()
 
     def _summon_and_talk(self, prefer: str = "voice") -> None:
-        if self.engine._live_on or self.engine._voice_on:
-            self.engine.stop_all()
-            self._idle_timer.stop()
-            self.hide()
-            return
+        """Always bring Tandem up and start listening (never minimizes — use Esc / Alt+Esc to stop & hide)."""
         self._idle_timer.stop()
         self.input_edit.clear()
         self._show_and_position()
         if prefer == "live":
-            self.engine.toggle_live(True)
+            if not self.engine._live_on:
+                self.engine.toggle_live(True)
         else:
-            self.engine.toggle_voice(True)
+            if not self.engine._voice_on:
+                self.engine.toggle_voice(True)
 
     # ------------------------------------------------------------- IPC bridge
     def _ipc_callback(self, req: dict) -> dict:
@@ -1263,19 +1293,17 @@ class TandemWindow(QWidget):
         elif action == "summon_voice":
             self._summon_and_talk("voice")
         elif action == "show":
-            self.show()
-            self.raise_()
-            self.activateWindow()
+            self._show_and_position()
             self.input_edit.setFocus()
             self._bump_idle_timer()
         elif action == "hide":
             self._idle_timer.stop()
             self.hide()
         elif action == "voice":
-            self.show()
+            self._show_and_position()
             self.engine.toggle_voice()
         elif action == "live":
-            self.show()
+            self._show_and_position()
             self.engine.toggle_live()
         elif action == "stop":
             self.engine.stop_all()
@@ -1302,7 +1330,7 @@ class TandemWindow(QWidget):
             self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             event.accept()
         elif event.button() == Qt.MouseButton.RightButton:
-            self._show_more_menu()
+            self._show_more_menu(event.globalPosition().toPoint())
             event.accept()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
