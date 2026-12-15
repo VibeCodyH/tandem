@@ -13,25 +13,25 @@ from PIL import Image
 from websockets.asyncio.client import unix_connect
 from websockets.asyncio.server import unix_serve
 
-from freefall.act.executor import Executor
-from freefall.act.quartz import DryRunBackend
-from freefall.brain import Brain, BrainConfig
-from freefall.capture.ring import FrameRing
-from freefall.cli import pointer_check
-from freefall.clock import SessionClock
-from freefall.commands import Command, Rejected, parse_line
-from freefall.config import Config, load_config
-from freefall.decide.fake import FakeDecider
-from freefall.point import PointerError, get_pointer, guard_for, pointer_url
-from freefall.point.dexter import DexterPointer, PointResult, cleartext_remote, probe
-from freefall.point.gestures import Gesture, Lane, classify
-from freefall.point.wire import Rect, WireError, decode
-from freefall.privacy import box_around
-from freefall.providers.fake import FakeProvider
-from freefall.safety.gate import SafetyGate
-from freefall.safety.killswitch import KillSwitch
-from freefall.server.session import Session
-from freefall.types import Frame
+from tandem.act.executor import Executor
+from tandem.act.quartz import DryRunBackend
+from tandem.brain import Brain, BrainConfig
+from tandem.capture.ring import FrameRing
+from tandem.cli import pointer_check
+from tandem.clock import SessionClock
+from tandem.commands import Command, Rejected, parse_line
+from tandem.config import Config, load_config
+from tandem.decide.fake import FakeDecider
+from tandem.point import PointerError, get_pointer, guard_for, pointer_url
+from tandem.point.dexter import DexterPointer, PointResult, cleartext_remote, probe
+from tandem.point.gestures import Gesture, Lane, classify
+from tandem.point.wire import Rect, WireError, decode
+from tandem.privacy import box_around
+from tandem.providers.fake import FakeProvider
+from tandem.safety.gate import SafetyGate
+from tandem.safety.killswitch import KillSwitch
+from tandem.server.session import Session
+from tandem.types import Frame
 
 W, H = 400, 300
 APP = (100, 80, 300, 220)  # the target app's window in frame px; black elsewhere
@@ -167,7 +167,7 @@ def test_classify_reads_each_dexter_gesture():
     assert classify(rows(0.2, 0.3, left=(1, 0, 0, 0)), held=True).kind == "release"
 
 
-def test_lane_maps_gestures_to_gated_freefall_lines():
+def test_lane_maps_gestures_to_gated_tandem_lines():
     cap = Rect(50, 40, 300, 200)
     lane = Lane(cap)
 
@@ -354,8 +354,8 @@ def test_pointer_lines_cannot_nest_a_point():
 def test_background_point_goes_through_session_brain_and_wire_sink(monkeypatch):
     """A point line in background mode: each pointer line gets a cmd id, the
     gate and a computer.commands round trip in background mode; nothing else."""
-    from freefall.server import Hub
-    from freefall.server.session import HEADER
+    from tandem.server import Hub
+    from tandem.server.session import HEADER
 
     pointer = ScriptedPointer(["move 150 100", "click 200 150"])
     monkeypatch.setattr(Session, "pointer", lambda self: pointer if self.target_app else None)
@@ -434,8 +434,8 @@ def test_session_builds_a_pointer_only_for_a_target_app_client(monkeypatch):
 
 
 def test_pointer_config_and_url_rules(monkeypatch):
-    monkeypatch.setenv("FREEFALL_POINTER", "dexter")
-    monkeypatch.setenv("FREEFALL_DEXTER_URL", "ws://127.0.0.1:8770/ws")
+    monkeypatch.setenv("TANDEM_POINTER", "dexter")
+    monkeypatch.setenv("TANDEM_DEXTER_URL", "ws://127.0.0.1:8770/ws")
     cfg = load_config("/nonexistent.toml")
     assert pointer_url(cfg.pointer, cfg) == "ws://127.0.0.1:8770/ws"
     assert pointer_url("dexter:wss://gpu.example:443/ws", cfg) == "wss://gpu.example:443/ws"
@@ -455,7 +455,7 @@ def test_pointer_config_and_url_rules(monkeypatch):
 
 
 def test_url_errors_never_print_a_secret():
-    from freefall.point.dexter import check_url
+    from tandem.point.dexter import check_url
 
     at = chr(64)
     bad = [
@@ -484,7 +484,7 @@ def test_remote_cleartext_needs_an_explicit_opt_in(monkeypatch):
         pointer_url("dexter:ws://10.0.0.5:8765/ws", cfg)
     with pytest.raises(PointerError, match="unencrypted"):
         pointer_url("dexter:ws://gpu.example:8765/ws", cfg)
-    monkeypatch.setenv("FREEFALL_DEXTER_ALLOW_CLEARTEXT", "1")
+    monkeypatch.setenv("TANDEM_DEXTER_ALLOW_CLEARTEXT", "1")
     cfg = load_config("/nonexistent.toml")
     assert cfg.dexter_allow_cleartext is True
     assert pointer_url("dexter:ws://10.0.0.5:8765/ws", cfg) == "ws://10.0.0.5:8765/ws"
@@ -494,7 +494,7 @@ def test_doctor_pointer_check():
     line, fix = pointer_check(Config())
     assert line.startswith("off") and fix is None
     line, fix = pointer_check(Config(pointer="dexter"))
-    assert "MISCONFIGURED" in line and "FREEFALL_DEXTER_URL" in fix
+    assert "MISCONFIGURED" in line and "TANDEM_DEXTER_URL" in fix
 
     async def up(url, key):
         return "model dexter-1-0.8b, 30 Hz, handshake 4 ms"
@@ -524,7 +524,7 @@ def test_probe_handshake_sends_no_frames():
 
 
 def test_mcp_point_tool_quotes_the_instruction():
-    from freefall.mcp import build
+    from tandem.mcp import build
 
     class Bridge:
         async def call(self, op, **args):
@@ -538,7 +538,7 @@ def test_mcp_point_tool_quotes_the_instruction():
     server = build(bridge)
 
     async def go():
-        return await server.call_tool("freefall_point", {"instruction": 'Click "Apply" \\ now'})
+        return await server.call_tool("tandem_point", {"instruction": 'Click "Apply" \\ now'})
 
     asyncio.run(go())
     op, args = bridge.last

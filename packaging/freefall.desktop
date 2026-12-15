@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Freefall
-Comment=Hands-free voice and screen computer-use agent for Linux
-Exec=freefall app
-Icon=audio-input-microphone
-Terminal=false
-Categories=Utility;Accessibility;
-StartupWMClass=freefall

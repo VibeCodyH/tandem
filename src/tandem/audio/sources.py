@@ -1,0 +1,324 @@
+"""Audio sources yielding mono PCM16 chunks: WAV files (real-time paced or fast)
+and the live microphone (PipeWire `pw-record`, PulseAudio `parec`, ALSA `arecord`,
+or `sounddevice`). Also includes lightweight PCM playback and optional TTS."""
+from __future__ import annotations
+
+import array
+import asyncio
+import math
+import shutil
+import subprocess
+import sys
+import wave
+from pathlib import Path
+from typing import AsyncIterator
+
+CHUNK_MS = 30
+
+
+def read_wav(path: str | Path) -> tuple[bytes, int]:
+    """Return (mono PCM16LE bytes, sample_rate)."""
+    with wave.open(str(path), "rb") as w:
+        if w.getsampwidth() != 2:
+            raise ValueError("only 16-bit PCM WAV is supported")
+        rate = w.getframerate()
+        ch = w.getnchannels()
+        data = w.readframes(w.getnframes())
+    if ch == 1:
+        return data, rate
+    samples = array.array("h")
+    samples.frombytes(data)
+    mono = array.array("h", (sum(samples[i : i + ch]) // ch for i in range(0, len(samples), ch)))
+    return mono.tobytes(), rate
+
+
+def write_wav(path: str | Path, pcm: bytes, rate: int) -> None:
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm)
+
+
+def resample(pcm: bytes, src: int, dst: int) -> bytes:
+    """Linear resampling of mono PCM16, good enough for speech."""
+    if src == dst:
+        return pcm
+    s = array.array("h")
+    s.frombytes(pcm)
+    n = int(len(s) * dst / src)
+    out = array.array("h", [0] * n)
+    for i in range(n):
+        pos = i * src / dst
+        j = int(pos)
+        frac = pos - j
+        a = s[j] if j < len(s) else 0
+        b = s[j + 1] if j + 1 < len(s) else a
+        out[i] = int(a + (b - a) * frac)
+    return out.tobytes()
+
+
+def pcm_rms(pcm: bytes) -> float:
+    """Return normalized RMS level in [0.0, 1.0] for mono PCM16LE."""
+    if len(pcm) < 2:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
+    if not samples:
+        return 0.0
+    mean_sq = sum(s * s for s in samples) / len(samples)
+    return min(1.0, math.sqrt(mean_sq) / 16000.0)
+
+
+async def wav_chunks(path: str | Path, realtime: bool = True, chunk_ms: int = CHUNK_MS) -> AsyncIterator[tuple[bytes, int]]:
+    pcm, rate = read_wav(path)
+    step = rate * chunk_ms // 1000 * 2
+    for i in range(0, len(pcm), step):
+        if realtime:
+            await asyncio.sleep(chunk_ms / 1000)
+        yield pcm[i : i + step], rate
+
+
+def _linux_mic_cmd(rate: int, device: str | None = None) -> list[str] | None:
+    if shutil.which("pw-record"):
+        cmd = ["pw-record", "--format", "s16", "--rate", str(rate), "--channels", "1", "--raw"]
+        if device:
+            cmd.extend(["--target", device])
+        cmd.append("-")
+        return cmd
+    if shutil.which("parec"):
+        cmd = ["parec", "--format=s16le", f"--rate={rate}", "--channels=1", "--raw"]
+        if device:
+            cmd.extend(["--device", device])
+        return cmd
+    if shutil.which("arecord"):
+        cmd = ["arecord", "-q", "-f", "S16_LE", "-r", str(rate), "-c", "1", "-t", "raw"]
+        if device:
+            cmd.extend(["-D", device])
+        cmd.append("-")
+        return cmd
+    return None
+
+
+async def mic_chunks(
+    rate: int = 16000,
+    chunk_ms: int = CHUNK_MS,
+    device: str | None = None,
+) -> AsyncIterator[tuple[bytes, int]]:
+    """Live microphone stream yielding (mono PCM16LE bytes, sample_rate).
+
+    On Linux uses PipeWire `pw-record` (or `parec`/`arecord`) with zero extra
+    Python dependencies; falls back to `sounddevice`.
+    """
+    chunk_bytes = rate * chunk_ms // 1000 * 2
+    if sys.platform != "darwin":
+        cmd = _linux_mic_cmd(rate, device=device)
+        if cmd is not None:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                assert proc.stdout is not None
+                buf = bytearray()
+                while True:
+                    data = await proc.stdout.read(chunk_bytes)
+                    if not data:
+                        break
+                    buf.extend(data)
+                    while len(buf) >= chunk_bytes:
+                        yield bytes(buf[:chunk_bytes]), rate
+                        del buf[:chunk_bytes]
+            finally:
+                if proc.returncode is None:
+                    try:
+                        proc.terminate()
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+            return
+
+    try:
+        import sounddevice as sd
+    except ImportError as exc:  # pragma: no cover - optional
+        raise RuntimeError(
+            "live mic needs PipeWire (pw-record) on Linux or the voice extra: pip install 'tandem[voice]'"
+        ) from exc
+    loop = asyncio.get_running_loop()
+    q: asyncio.Queue[bytes] = asyncio.Queue()
+
+    def cb(indata, frames, t, status):  # pragma: no cover - needs hardware
+        loop.call_soon_threadsafe(q.put_nowait, bytes(indata))
+
+    blocksize = rate * chunk_ms // 1000
+    with sd.RawInputStream(samplerate=rate, channels=1, dtype="int16", blocksize=blocksize, callback=cb):
+        while True:
+            yield await q.get(), rate
+
+
+def list_linux_audio_sources() -> list[tuple[str, str]]:
+    """Return [(source_id, description)] of non-monitor PipeWire/PulseAudio microphones."""
+    if not shutil.which("pactl"):
+        return []
+    try:
+        r = subprocess.run(["pactl", "list", "short", "sources"], capture_output=True, text=True, timeout=2.0, check=False)
+        if r.returncode != 0:
+            return []
+        out = []
+        for line in r.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2 and not parts[1].endswith(".monitor"):
+                out.append((parts[1], parts[1]))
+        return out
+    except Exception:
+        return []
+
+
+async def play_pcm(pcm: bytes, rate: int = 24000) -> None:
+    """Play mono PCM16LE bytes asynchronously via PipeWire/PulseAudio/ALSA."""
+    if not pcm:
+        return
+    cmd = _linux_play_cmd(rate)
+    if not cmd:
+        return
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        await proc.communicate(pcm)
+    except Exception:
+        if proc.returncode is None:
+            proc.kill()
+
+
+def _linux_play_cmd(rate: int) -> list[str] | None:
+    if shutil.which("pw-play"):
+        return ["pw-play", "--format", "s16", "--rate", str(rate), "--channels", "1", "--raw", "-"]
+    if shutil.which("paplay"):
+        return ["paplay", "--raw", "--format=s16le", f"--rate={rate}", "--channels=1"]
+    if shutil.which("aplay"):
+        return ["aplay", "-q", "-f", "S16_LE", "-r", str(rate), "-c", "1", "-t", "raw", "-"]
+    return None
+
+
+class AudioStreamPlayer:
+    """Persistent gapless PCM16LE player for Live mode voice output.
+
+    Streams all chunks sequentially into ONE `pw-play` / `paplay` process
+    (avoiding overlapping subprocesses) and tracks `is_playing` (including an
+    acoustic echo tail) so the microphone can be gated while the agent speaks.
+    """
+
+    def __init__(self, rate: int = 24000, *, echo_tail_s: float = 0.65) -> None:
+        self.rate = rate
+        self.echo_tail_s = echo_tail_s
+        self._q: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._task: asyncio.Task | None = None
+        self._proc: asyncio.subprocess.Process | None = None
+        self._playing_until = 0.0
+
+    @property
+    def is_playing(self) -> bool:
+        import time
+
+        return time.monotonic() < self._playing_until
+
+    def start(self) -> "AudioStreamPlayer":
+        if self._task is None:
+            self._task = asyncio.create_task(self._writer())
+        return self
+
+    def write(self, pcm: bytes) -> None:
+        import time
+
+        if not pcm:
+            return
+        dur = len(pcm) / float(self.rate * 2)
+        now = time.monotonic()
+        base = max(now, self._playing_until - self.echo_tail_s)
+        self._playing_until = base + dur + self.echo_tail_s
+        self._q.put_nowait(pcm)
+
+    def clear(self) -> None:
+        while not self._q.empty():
+            try:
+                self._q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+    async def _spawn(self) -> asyncio.subprocess.Process | None:
+        cmd = _linux_play_cmd(self.rate)
+        if not cmd:
+            return None
+        return await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+
+    async def _writer(self) -> None:
+        try:
+            while True:
+                chunk = await self._q.get()
+                if chunk is None:
+                    break
+                if self._proc is None or self._proc.returncode is not None:
+                    self._proc = await self._spawn()
+                if self._proc is None or self._proc.stdin is None:
+                    continue
+                try:
+                    self._proc.stdin.write(chunk)
+                    await self._proc.stdin.drain()
+                except Exception:
+                    self._proc = None
+        except asyncio.CancelledError:
+            pass
+        finally:
+            await self._kill_proc()
+
+    async def _kill_proc(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                    await asyncio.wait_for(proc.wait(), timeout=0.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+    async def close(self) -> None:
+        self.clear()
+        self._q.put_nowait(None)
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+        await self._kill_proc()
+        self._playing_until = 0.0
+
+
+def speak_text(text: str) -> None:
+    """Best-effort non-blocking local TTS for short agent replies."""
+    clean = (text or "").strip()
+    if not clean:
+        return
+    if shutil.which("spd-say"):
+        subprocess.Popen(["spd-say", clean], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif shutil.which("espeak-ng"):
+        subprocess.Popen(["espeak-ng", "-s", "175", clean], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

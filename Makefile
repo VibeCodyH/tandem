@@ -1,5 +1,5 @@
 PYTHON ?= .venv/bin/python
-FREEFALL ?= .venv/bin/freefall
+TANDEM ?= .venv/bin/tandem
 
 .PHONY: install app voice doctor demo bench test link
 
@@ -8,25 +8,25 @@ install:
 	uv pip install --python $(PYTHON) -e ".[dev]"
 
 app:
-	$(FREEFALL) app
+	$(TANDEM) app
 
 voice:
-	$(FREEFALL) app --voice
+	$(TANDEM) app --voice
 
 doctor:
-	$(FREEFALL) doctor
+	$(TANDEM) doctor
 
 demo:
-	$(FREEFALL) run --dry-run --provider fake:demo --text "demo test"
+	$(TANDEM) run --dry-run --provider fake:demo --text "demo test"
 
 bench:
-	$(FREEFALL) bench -n 10
+	$(TANDEM) bench -n 10
 
 test:
 	.venv/bin/pytest
 
 link:
 	mkdir -p ~/.local/bin
-	ln -sf "$(CURDIR)/.venv/bin/freefall" ~/.local/bin/freefall
-	ln -sf "$(CURDIR)/.venv/bin/freefall-app" ~/.local/bin/freefall-app
-	@echo "Linked freefall and freefall-app into ~/.local/bin"
+	ln -sf "$(CURDIR)/.venv/bin/tandem" ~/.local/bin/tandem
+	ln -sf "$(CURDIR)/.venv/bin/tandem-app" ~/.local/bin/tandem-app
+	@echo "Linked tandem and tandem-app into ~/.local/bin"

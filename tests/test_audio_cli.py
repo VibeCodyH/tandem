@@ -3,10 +3,10 @@ import asyncio
 import json
 import math
 
-from freefall.audio import EnergyVAD, FakeSTT, VoicePipeline, read_wav, write_wav
-from freefall.audio.sources import resample, wav_chunks
-from freefall.cli import build_parser, main
-from freefall.decide.fake import FakeDecider
+from tandem.audio import EnergyVAD, FakeSTT, VoicePipeline, read_wav, write_wav
+from tandem.audio.sources import resample, wav_chunks
+from tandem.cli import build_parser, main
+from tandem.decide.fake import FakeDecider
 
 RATE = 16000
 

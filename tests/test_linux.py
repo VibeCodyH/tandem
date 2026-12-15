@@ -4,24 +4,24 @@ from __future__ import annotations
 import json
 import time
 
-from freefall.act.events import OSEvent
-from freefall.act.interrupt import ESC_KEYCODE, UserInputMonitor
-from freefall.act.keys import KEY_CODES
-from freefall.act.linux import LINUX_KEY_NAMES, LinuxBackend, linux_keycode
-from freefall.act.quartz import DryRunBackend
-from freefall.audio.sources import pcm_rms
-from freefall.audio.stt import GeminiTranscription, make_stt, resolve_auto_stt
-from freefall.capture.displays import (
+from tandem.act.events import OSEvent
+from tandem.act.interrupt import ESC_KEYCODE, UserInputMonitor
+from tandem.act.keys import KEY_CODES
+from tandem.act.linux import LINUX_KEY_NAMES, LinuxBackend, linux_keycode
+from tandem.act.quartz import DryRunBackend
+from tandem.audio.sources import pcm_rms
+from tandem.audio.stt import GeminiTranscription, make_stt, resolve_auto_stt
+from tandem.capture.displays import (
     display_at,
     parse_hyprland_monitors,
     parse_sway_outputs,
     parse_wlr_randr,
     parse_xrandr,
 )
-from freefall.config import Config
-from freefall.local_commands import try_local_command
-from freefall.safety.killswitch import KillSwitch
-from freefall.ui.ipc import IPCServer, send_ctl
+from tandem.config import Config
+from tandem.local_commands import try_local_command
+from tandem.safety.killswitch import KillSwitch
+from tandem.ui.ipc import IPCServer, send_ctl
 
 
 def test_parse_hyprland_dual_monitors_and_rotation():
@@ -58,7 +58,7 @@ def test_parse_sway_wlr_and_xrandr():
     assert len(xr) == 2 and xr[0].name == "DP-1" and xr[1].x == 2560.0
 
 
-def test_all_freefall_keys_mapped_to_linux_evdev():
+def test_all_tandem_keys_mapped_to_linux_evdev():
     for key in KEY_CODES:
         assert key in LINUX_KEY_NAMES
         code = linux_keycode(key)
@@ -104,7 +104,7 @@ def test_monitor_skips_virtual_devices_and_handles_esc_double():
     ks = KillSwitch()
     killed = []
     mon = UserInputMonitor(ks, on_kill=lambda: killed.append(True))
-    assert mon._is_virtual_device("freefall-virtual-input")
+    assert mon._is_virtual_device("tandem-virtual-input")
     assert mon._is_virtual_device("ydotoold virtual device")
     assert not mon._is_virtual_device("BY Tech Gaming Keyboard")
 
@@ -158,11 +158,11 @@ def test_pcm_rms_and_ipc_roundtrip(tmp_path, monkeypatch):
 
 
 def test_codex_provider_registry_and_discovery_ranking():
-    from freefall.providers import get_provider
-    from freefall.providers.codex import CodexProvider
-    from freefall.providers.discovery import CURATED_PLANNER_MODELS, _rank_openai
-    from freefall.providers.openai_responses import image_part
-    from freefall.types import Frame
+    from tandem.providers import get_provider
+    from tandem.providers.codex import CodexProvider
+    from tandem.providers.discovery import CURATED_PLANNER_MODELS, _rank_openai
+    from tandem.providers.openai_responses import image_part
+    from tandem.types import Frame
 
     p = get_provider("codex:gpt-6.3-astra", Config())
     assert isinstance(p, CodexProvider)
@@ -176,9 +176,9 @@ def test_codex_provider_registry_and_discovery_ranking():
 
 
 def test_open_command_and_decisive_local_open():
-    from freefall.act.events import HeldState, plan_events
-    from freefall.commands import Command, parse_line
-    from freefall.open_target import resolve_open_target
+    from tandem.act.events import HeldState, plan_events
+    from tandem.commands import Command, parse_line
+    from tandem.open_target import resolve_open_target
 
     # First-class `open` command in planner grammar
     cmd = parse_line('open "https://x.com"')
@@ -211,7 +211,7 @@ def test_open_command_and_decisive_local_open():
 
 def test_audio_stream_player_echo_gate_timing():
     import asyncio
-    from freefall.audio.sources import AudioStreamPlayer
+    from tandem.audio.sources import AudioStreamPlayer
 
     async def _run():
         p = AudioStreamPlayer(rate=24000, echo_tail_s=0.3)
@@ -227,9 +227,9 @@ def test_audio_stream_player_echo_gate_timing():
 
 def test_capturer_follows_dynamic_display_picker():
     from PIL import Image
-    from freefall.capture.capturer import Capturer
-    from freefall.clock import SessionClock
-    from freefall.types import DisplayGeometry
+    from tandem.capture.capturer import Capturer
+    from tandem.clock import SessionClock
+    from tandem.types import DisplayGeometry
 
     d1 = DisplayGeometry(0, 0, 0, 2560, 1440, 1.0, True, name="DP-2")
     d2 = DisplayGeometry(1, 2560, 0, 2560, 1440, 1.0, False, name="DP-3")
@@ -251,7 +251,7 @@ def test_capturer_follows_dynamic_display_picker():
 
 
 def test_openai_responses_uses_low_reasoning_and_safe_token_floor():
-    from freefall.providers.openai_responses import _supports_reasoning
+    from tandem.providers.openai_responses import _supports_reasoning
 
     assert _supports_reasoning("gpt-6.3-astra")
     assert _supports_reasoning("gpt-5.4")
@@ -259,9 +259,9 @@ def test_openai_responses_uses_low_reasoning_and_safe_token_floor():
 
 
 def test_combined_all_displays_mapping():
-    from freefall.act.mapping import Mapping
-    from freefall.capture.displays import combined_display
-    from freefall.types import DisplayGeometry, Frame
+    from tandem.act.mapping import Mapping
+    from tandem.capture.displays import combined_display
+    from tandem.types import DisplayGeometry, Frame
 
     d1 = DisplayGeometry(0, 0, 0, 2560, 1440, 1.0, False, name="DP-2")
     d2 = DisplayGeometry(1, 2560, 0, 2560, 1440, 1.0, True, name="DP-3")
@@ -279,7 +279,7 @@ def test_combined_all_displays_mapping():
 
 def test_energy_vad_end_event_for_voice_loop():
     import struct
-    from freefall.audio.vad import EnergyVAD
+    from tandem.audio.vad import EnergyVAD
 
     vad = EnergyVAD(rate=16000, margin_db=9.0, min_db=-42.0, start_ms=90, hangover_ms=520, noise_db=-42.0)
     quiet = struct.pack("<480h", *([20] * 480))  # 30ms quiet

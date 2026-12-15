@@ -1,58 +1,78 @@
-# Freefall for Linux
+# Tandem
 
-An open-source, model-agnostic **voice-and-screen computer-use agent for Linux** (Wayland / Hyprland / Sway & X11), ported from [Freefall](https://github.com/walidboulanouar/freefall) with hands-free accessibility controls and instant offline commands inspired by [Opensky](https://github.com/saadkamal/opensky).
+**Talk to your Linux desktop, and let it do the clicking.**
 
-## What works on Linux
+Tandem is a tiny, frosted-glass voice bar for Linux that lets you and your AI work side-by-side — *in tandem*. Hit one shortcut, say what you want, and watch it open sites, click around, scroll, type, and jump across all of your monitors without you having to reach for the mouse.
 
-- **Multi-monitor Wayland & Hyprland** — detects every connected monitor (e.g. dual 1440p displays), tracks the live cursor across displays, and maps screenshot pixels accurately to global coordinates.
-- **Fast screen capture** — `grim` (in-memory PPM stream, ~90 ms per 1440p HDR frame) on Wayland, `mss` on X11.
-- **Native low-latency input injection** — persistent virtual `/dev/uinput` (`evdev`) pointer & keyboard for clicks, drags, holds, scrolling, and shortcuts, paired with Hyprland `hyprctl` cursor positioning and `wtype` for full UTF-8 typing. Falls back cleanly to `ydotool` / `xdotool`.
-- **Real Wayland killswitch (`Esc × 2`) & pause-on-touch** — listen-only `evdev` monitor on physical `/dev/input/event*` devices (ignoring Freefall's own virtual device), so pressing **Esc twice** within 1 second stops everything immediately from any app, and touching your real mouse or keyboard pauses Drive mode.
-- **Hands-free voice & Live mode** — native PipeWire (`pw-record` / `pw-play`) microphone capture with Energy VAD continuous listening (no need to hold push-to-talk keys!), plus always-on **Gemini Live** and **OpenAI Realtime** sessions.
-- **Instant offline local commands** — zero-latency everyday commands (`scroll down`, `scroll up`, `click`, `double click`, `right click`, `copy`, `paste`, `undo`, `new tab`, `close tab`, `back`, `open browser`, `open files`, `workspace 2`, `screenshot`, `type ...`) run locally in <15 ms without calling an API.
-- **Native PyQt6 floating bar & click-through overlay** — dark translucent bar with mode switch (`Dry-run` / `Drive`), display selector, live mic level meter, confirmation pill for risky actions, visual target reticle overlay, system tray, and instant IPC (`freefall ctl`) for Hyprland keybindings.
-- **Any model** — Gemini, OpenAI, Anthropic, OpenRouter, Mistral, Groq, Ollama, LM Studio, vLLM, or offline `fake:demo`.
-- **AT-SPI2 Accessibility** — optional UI element inspection via `pyatspi`.
-- **MCP server & Brain WebSocket server** — `freefall mcp` and `freefall serve`.
+Built for **Linux first** (especially Wayland & Hyprland multi-monitor setups, plus X11), completely open source, and works with whatever AI model you already pay for.
 
-## Quick start
+---
 
-```bash
-# Check permissions, monitors, mic, and API keys
-freefall doctor
+## Why Tandem?
 
-# Launch the floating voice & command bar
-freefall app
+Sometimes your hands are busy — or resting, or recovering from an injury — and you just want to lean back and say:
 
-# Or start directly with hands-free voice listening ON
-freefall app --voice
-```
+- *"Open X"*
+- *"Click my notifications"*
+- *"Scroll down"*
+- *"Open YouTube and search for lo-fi beats"*
+- *"Copy that"* / *"Paste"* / *"Close tab"* / *"Workspace 2"*
 
-### Safe CLI dry run (no API key needed)
+When you aren't using it, Tandem stays quietly tucked in your system tray. Hit **`Alt + Space`** and a small frosted-glass pill floats right on top of your windows, listens to you naturally, shows a little glow while it's thinking and acting, and tucks itself back away when you're done.
 
-```bash
-freefall run --dry-run --provider fake:demo --text "check my screen"
-```
+---
 
-### Real CLI run (voice or text)
+## What makes it feel good
+
+- **Hands-free by default** — No awkward holding down three keys while talking. Tap `Alt + Space`, talk normally, and Tandem listens for when you finish speaking.
+- **Sees all your screens at once** — Have two or three monitors? Tandem watches all of them together and moves straight to the right screen without you nudging the mouse over there.
+- **Fast for the everyday stuff** — Simple things like opening sites (`open X`, `open YouTube`, `google ...`), scrolling, clicking, copy/paste, and switching tabs happen instantly on your machine without waiting on an AI model.
+- **Use any AI you want** — Plug in OpenAI, Google Gemini, Claude, OpenRouter, Mistral, Ollama (fully local), or your existing ChatGPT Codex login. Tandem even fetches the models your account already has access to.
+- **You're always in charge** — Double-tap **`Esc`** anywhere on your computer to stop everything instantly. Touch your real mouse or keyboard and Tandem steps back. Risky actions (sending, deleting, buying) ask you first.
+
+---
+
+## Get started in a minute
 
 ```bash
-export GEMINI_API_KEY=...   # or OPENROUTER_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / MISTRAL_API_KEY
-freefall run --live --voice --provider gemini:gemini-2.5-flash --stt auto
+git clone https://github.com/yourname/tandem && cd tandem
+make install
+make link
 ```
 
-## Hyprland Integration
+Check that your Linux desktop tools (screen capture, mic, input) are ready:
 
-Copy [packaging/hyprland/freefall.lua](packaging/hyprland/freefall.lua) into `~/.config/hypr/hyprland.lua` (or `dofile` it) to float the bar, make the visual overlay click-through, and bind global hotkeys:
+```bash
+tandem doctor
+```
 
-| Hotkey | Command | Action |
-|---|---|---|
-| `Super + Alt + F` | `freefall ctl toggle` | Show / hide the Freefall bar |
-| `Super + Alt + V` | `freefall ctl voice` | Toggle hands-free voice listening |
-| `Super + Alt + L` | `freefall ctl live` | Toggle Gemini Live / OpenAI Realtime |
-| `Super + Alt + Esc` | `freefall ctl stop` | Emergency stop |
-| `Esc` twice (anywhere) | built-in `evdev` killswitch | Instant stop + release held keys |
+Start Tandem quietly in your system tray:
 
-## License
+```bash
+tandem app --tray
+```
 
-MIT. Based on [Freefall](https://github.com/walidboulanouar/freefall).
+Click the **⋯** button on the pill → **Settings & API Keys** to drop in your API key (saved safely in your system keyring) and pick your favorite model.
+
+### Everyday shortcuts (Hyprland)
+
+Drop [packaging/hyprland/tandem.lua](packaging/hyprland/tandem.lua) into your Hyprland config so the pill always floats on top with real frosted blur:
+
+- **`Alt + Space`** — Pop up Tandem and start talking (hit it again to stop & tuck away)
+- **`Super + Alt + F`** — Show or hide the bar without turning on the mic
+- **`Esc` twice anywhere** — Emergency stop
+
+### Want to use it from the terminal?
+
+```bash
+tandem run --dry-run --provider fake:demo --text "try a safe preview"
+tandem run --live --voice --provider openai:gpt-6.3-astra
+```
+
+---
+
+## License & Thanks
+
+**MIT License** — free to use, tweak, fork, and share. See [LICENSE](LICENSE).
+
+Tandem started as a Linux port of [Freefall](https://github.com/walidboulanouar/freefall) and takes a lot of UX inspiration from [Opensky](https://github.com/saadkamal/opensky). Big thanks to both projects!

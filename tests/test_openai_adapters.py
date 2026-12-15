@@ -5,13 +5,13 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from freefall.decide.base import Question
-from freefall.decide.jev import JevDecider
-from freefall.decide.openai_decisions import OpenAIDecisions
-from freefall.decide.structured import StructuredDecider
-from freefall.providers.base import Frame, Message, ToolSpec
-from freefall.providers.openai_realtime import OpenAIRealtime
-from freefall.providers.openai_responses import OpenAIResponses
+from tandem.decide.base import Question
+from tandem.decide.jev import JevDecider
+from tandem.decide.openai_decisions import OpenAIDecisions
+from tandem.decide.structured import StructuredDecider
+from tandem.providers.base import Frame, Message, ToolSpec
+from tandem.providers.openai_realtime import OpenAIRealtime
+from tandem.providers.openai_responses import OpenAIResponses
 
 FRAME = Frame(b"abc", 2, 1, 0)
 QUESTIONS = [
@@ -26,7 +26,7 @@ def mock_http(handler):
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     # Decisions uses the pooled client from providers._http; Jev opens its own.
     with patch("httpx.AsyncClient", return_value=client), patch(
-        "freefall.decide.openai_decisions.client", return_value=client
+        "tandem.decide.openai_decisions.client", return_value=client
     ):
         yield client
 
@@ -160,7 +160,7 @@ class AdapterTests(IsolatedAsyncioTestCase):
             '{"type":"response.output_text.delta","delta":"OK"}',
             '{"type":"response.done","response":{"status":"completed"}}',
         ]
-        with patch("freefall.providers.openai_realtime.connect") as connect:
+        with patch("tandem.providers.openai_realtime.connect") as connect:
             connect.return_value.__aenter__.return_value = ws
             stream = OpenAIRealtime(api_key="test").stream(
                 [], images=[FRAME], audio=audio()

@@ -12,14 +12,14 @@ from websockets.asyncio.server import unix_serve
 
 import pytest
 
-from freefall.cli import build_parser, doctor_fixes, doctor_notes, main, serve_notes
-from freefall.commands import Command, parse_all, parse_line
-from freefall.config import Config
-from freefall.providers import get_provider
-from freefall.providers.fake import DEMO_SCRIPT
-from freefall.server import Hub
-from freefall.server.dispatch import DryRunOnly, WireSink
-from freefall.server.session import HEADER, Session
+from tandem.cli import build_parser, doctor_fixes, doctor_notes, main, serve_notes
+from tandem.commands import Command, parse_all, parse_line
+from tandem.config import Config
+from tandem.providers import get_provider
+from tandem.providers.fake import DEMO_SCRIPT
+from tandem.server import Hub
+from tandem.server.dispatch import DryRunOnly, WireSink
+from tandem.server.session import HEADER, Session
 
 ALL_OK = [("Screen Recording", "ok", ""), ("Input Monitoring", "ok", ""), ("Post events", "ok", ""),
           ("Accessibility", "ok", ""), ("Microphone", "ok", "")]

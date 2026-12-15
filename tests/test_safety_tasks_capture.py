@@ -2,14 +2,14 @@ import asyncio
 
 from PIL import Image
 
-from freefall.capture.gate import ChangeGate, downscale, encode_jpeg, fit_size
-from freefall.capture.ring import FrameRing
-from freefall.commands import parse_line
-from freefall.decide.fake import FakeDecider
-from freefall.safety.gate import SafetyGate
-from freefall.safety.killswitch import KillSwitch
-from freefall.tasks import TaskStore
-from freefall.types import Frame
+from tandem.capture.gate import ChangeGate, downscale, encode_jpeg, fit_size
+from tandem.capture.ring import FrameRing
+from tandem.commands import parse_line
+from tandem.decide.fake import FakeDecider
+from tandem.safety.gate import SafetyGate
+from tandem.safety.killswitch import KillSwitch
+from tandem.tasks import TaskStore
+from tandem.types import Frame
 
 
 def run(coro):

@@ -12,13 +12,13 @@ from websockets.asyncio.server import unix_serve
 from websockets.asyncio.client import unix_connect
 from mcp.shared.memory import create_connected_server_and_client_session
 
-from freefall.config import Config
-from freefall.mcp import build
-from freefall.providers.fake import FakeProvider
-from freefall.server import Hub
-from freefall.server.session import HEADER, Session
-from freefall.server.dispatch import stale
-from freefall.commands import parse_line
+from tandem.config import Config
+from tandem.mcp import build
+from tandem.providers.fake import FakeProvider
+from tandem.server import Hub
+from tandem.server.session import HEADER, Session
+from tandem.server.dispatch import stale
+from tandem.commands import parse_line
 
 
 def frame(seq=17, color="white"):
@@ -57,7 +57,7 @@ async def client(mode="dry-run"):
                 mode=mode,
                 modes=["dry-run", "background", "drive"],
             )
-            await until(ws, "session.created", brain="freefall/0.2")
+            await until(ws, "session.created", brain="tandem/0.2")
             await until(ws, "computer.label.updated", label="Listening")
             await ws.send(frame())
             await send(ws, "media.frame.meta", seq=17, display=7)
@@ -87,7 +87,7 @@ def test_streaming_and_audio(monkeypatch):
             yield 'done "ok"'
 
     monkeypatch.setattr(
-        "freefall.server.session.get_provider", lambda *_: Planner()
+        "tandem.server.session.get_provider", lambda *_: Planner()
     )
 
     async def run():
@@ -169,7 +169,7 @@ def test_consent_confirmation_and_revocation():
 
 def test_stale_replans(monkeypatch):
     planner = FakeProvider(script=["click 2 3\npress space\n", 'done "new"'])
-    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+    monkeypatch.setattr("tandem.server.session.get_provider", lambda *_: planner)
 
     async def run():
         async with client() as (ws, s):
@@ -203,7 +203,7 @@ def test_brain_rejects_browser_origins_and_bad_handshakes(monkeypatch):
     from websockets.asyncio.client import connect
     from websockets.asyncio.server import serve as listen
     from websockets.exceptions import InvalidStatus, ConnectionClosedError
-    from freefall import server
+    from tandem import server
 
     async def run():
         ready = asyncio.get_running_loop().create_future()
@@ -240,11 +240,11 @@ def test_http_auth(monkeypatch):
     import httpx
     import secrets
 
-    monkeypatch.delenv("FREEFALL_MCP_TOKEN", raising=False)
-    with pytest.raises(ValueError, match="FREEFALL_MCP_TOKEN"):
+    monkeypatch.delenv("TANDEM_MCP_TOKEN", raising=False)
+    with pytest.raises(ValueError, match="TANDEM_MCP_TOKEN"):
         build(http=True).streamable_http_app()
     token = secrets.token_hex(32)
-    monkeypatch.setenv("FREEFALL_MCP_TOKEN", token)
+    monkeypatch.setenv("TANDEM_MCP_TOKEN", token)
     async def run():
         app = build(http=True).streamable_http_app()
         async with (
@@ -256,7 +256,7 @@ def test_http_auth(monkeypatch):
                 assert (await c.post("/mcp", headers=headers)).status_code == 401
             response = await c.post("/mcp", headers=[auth, ("Accept", "application/json, text/event-stream")],
                                     json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-            assert response.status_code == 200 and "freefall_observe" in response.text
+            assert response.status_code == 200 and "tandem_observe" in response.text
 
     asyncio.run(run())
 
@@ -271,48 +271,48 @@ def test_sdk_tools():
             assert len(tools) == 9 and all(
                 t.description and t.inputSchema for t in tools
             )
-            assert (await c.call_tool("freefall_observe", {})).content[
+            assert (await c.call_tool("tandem_observe", {})).content[
                 1
             ].mimeType == "image/jpeg"
-            assert (await c.call_tool("freefall_set_mode", {"mode": "drive"})).isError
+            assert (await c.call_tool("tandem_set_mode", {"mode": "drive"})).isError
             q = dict(name="ok", kind="predicate", instructions="Ready?")
             assert (
                 "probability"
-                in (await c.call_tool("freefall_decide", {"questions": [q]})).content[0].text
+                in (await c.call_tool("tandem_decide", {"questions": [q]})).content[0].text
             )
             assert (
                 "denied"
-                in (await c.call_tool("freefall_act", {"lines": ['type "sudo test"']}))
+                in (await c.call_tool("tandem_act", {"lines": ['type "sudo test"']}))
                 .content[0]
                 .text
             )
-            assert (await c.call_tool("freefall_act", {"lines": ["click 500 500"]})).isError
-            result = await c.call_tool("freefall_run_task", {"text": "hello"})
+            assert (await c.call_tool("tandem_act", {"lines": ["click 500 500"]})).isError
+            result = await c.call_tool("tandem_run_task", {"text": "hello"})
             key = json.loads(result.content[0].text)["task_id"]
             await until(ws, "computer.commands")
-            assert not (await c.call_tool("freefall_stop", {})).isError
+            assert not (await c.call_tool("tandem_stop", {})).isError
             assert (
                 "stopped"
-                in (await c.call_tool("freefall_task_status", {"id": key})).content[0].text
+                in (await c.call_tool("tandem_task_status", {"id": key})).content[0].text
             )
-            assert "hello" in (await c.call_tool("freefall_tasks", {})).content[0].text
+            assert "hello" in (await c.call_tool("tandem_tasks", {})).content[0].text
 
     asyncio.run(run())
 
 
 def test_fallback_starts_capture_and_simulates(monkeypatch, tmp_path):
-    from freefall.mcp import Bridge
-    from freefall.capture.capturer import Capturer
-    from freefall.types import DisplayGeometry, Frame
+    from tandem.mcp import Bridge
+    from tandem.capture.capturer import Capturer
+    from tandem.types import DisplayGeometry, Frame
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("freefall.mcp.socket_path", lambda _: "unused")
+    monkeypatch.setattr("tandem.mcp.socket_path", lambda _: "unused")
     monkeypatch.setattr(
-        "freefall.mcp.load_config", lambda: Config(provider="fake", decider="fake")
+        "tandem.mcp.load_config", lambda: Config(provider="fake", decider="fake")
     )
     display = DisplayGeometry(1, 0, 0, 128, 96, 1)
-    monkeypatch.setattr("freefall.capture.displays.pick_display", lambda _: display)
-    monkeypatch.setattr("freefall.capture.backends.make_backend", lambda *_: None)
+    monkeypatch.setattr("tandem.capture.displays.pick_display", lambda _: display)
+    monkeypatch.setattr("tandem.capture.backends.make_backend", lambda *_: None)
 
     def fake_start(self):
         self.ring.push(Frame(frame()[13:], 128, 96, 0, display=display))
@@ -337,7 +337,7 @@ def test_fallback_starts_capture_and_simulates(monkeypatch, tmp_path):
 def test_confirmation_approval_and_task_events(monkeypatch):
     # A background task needs a non-scripted planner (fake: runs in dry-run only),
     # so stand one in under a real-looking spec.
-    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider())
+    monkeypatch.setattr("tandem.server.session.get_provider", lambda *_: FakeProvider())
 
     async def run():
         async with client("background") as (ws, s):

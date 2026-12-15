@@ -9,12 +9,12 @@ import asyncio
 
 import pytest
 
-from freefall.brain import Brain, BrainConfig, system_prompt
-from freefall.capture.ring import FrameRing
-from freefall.clock import SessionClock
-from freefall.act.executor import Executor
-from freefall.act.quartz import DryRunBackend
-from freefall.commands import (
+from tandem.brain import Brain, BrainConfig, system_prompt
+from tandem.capture.ring import FrameRing
+from tandem.clock import SessionClock
+from tandem.act.executor import Executor
+from tandem.act.quartz import DryRunBackend
+from tandem.commands import (
     NORM1000,
     PIXELS,
     Command,
@@ -24,13 +24,13 @@ from freefall.commands import (
     parse_all,
     parse_line,
 )
-from freefall.config import Config
-from freefall.decide.fake import FakeDecider
-from freefall.providers import get_provider
-from freefall.providers.fake import FakeProvider
-from freefall.safety.gate import SafetyGate
-from freefall.safety.killswitch import KillSwitch
-from freefall.types import Frame
+from tandem.config import Config
+from tandem.decide.fake import FakeDecider
+from tandem.providers import get_provider
+from tandem.providers.fake import FakeProvider
+from tandem.safety.gate import SafetyGate
+from tandem.safety.killswitch import KillSwitch
+from tandem.types import Frame
 
 
 def one(text, w, h, space=NORM1000):

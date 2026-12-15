@@ -4,11 +4,11 @@ import json
 import httpx
 import pytest
 
-from freefall.config import Config, load_config, split_spec
-from freefall.decide import get_decider
-from freefall.providers import _http, get_provider
-from freefall.providers.base import Message, ProviderError
-from freefall.types import Frame
+from tandem.config import Config, load_config, split_spec
+from tandem.decide import get_decider
+from tandem.providers import _http, get_provider
+from tandem.providers.base import Message, ProviderError
+from tandem.types import Frame
 
 FRAME = Frame(b"jpg", 4, 2, 0.0)
 MSGS = [Message("system", "sys"), Message("user", "do it")]
@@ -130,12 +130,12 @@ def test_registry_and_config(monkeypatch, tmp_path):
     assert cfg.provider == "anthropic:m" and cfg.max_turns == 9
     assert cfg.api_key("anthropic") == "secret-value-123" and cfg.api_key_source("anthropic") == "MY_CLAUDE"
     assert "secret-value-123" not in json.dumps(cfg.public_dict())
-    monkeypatch.setenv("FREEFALL_MAX_TURNS", "4")
+    monkeypatch.setenv("TANDEM_MAX_TURNS", "4")
     assert load_config(toml).max_turns == 4
 
 
 def test_gemini_thinking_defaults_and_400_retry(mock, monkeypatch):
-    from freefall.providers.gemini import default_thinking
+    from tandem.providers.gemini import default_thinking
 
     assert default_thinking("gemini-2.5-flash") == {"thinkingBudget": 0}
     assert default_thinking("gemini-3.5-flash-lite") == {"thinkingLevel": "minimal"}
