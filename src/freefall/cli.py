@@ -714,11 +714,17 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.set_defaults(func=cmd_mcp)
 
     app_p = sub.add_parser("app", help="launch the native Linux desktop floating bar & companion overlay")
+    app_p.add_argument("--tray", action="store_true", help="start minimized in the system tray")
     app_p.add_argument("--voice", action="store_true", help="start hands-free voice listening immediately")
+    app_p.add_argument("--live", action="store_true", help="start always-on Live mode immediately")
     app_p.set_defaults(func=cmd_app)
 
+    summon_p = sub.add_parser("summon", help="bring up hovering Freefall bar & start talking (or stop & hide to tray)")
+    summon_p.add_argument("--voice", action="store_true", help="prefer VAD voice mode over Live mode")
+    summon_p.set_defaults(func=cmd_summon)
+
     ctl_p = sub.add_parser("ctl", help="send an instant IPC command to the running Freefall app (for hotkeys)")
-    ctl_p.add_argument("action", choices=["toggle", "show", "hide", "voice", "live", "stop", "run", "quit"])
+    ctl_p.add_argument("action", choices=["toggle", "summon", "summon_voice", "show", "hide", "voice", "live", "stop", "run", "quit"])
     ctl_p.add_argument("text", nargs="*", help="optional task text for `ctl run`")
     ctl_p.set_defaults(func=cmd_ctl)
     return p
@@ -775,11 +781,31 @@ def cmd_mcp(args):
 
 
 def cmd_app(args) -> int:
+    if getattr(args, "tray", False):
+        os.environ["FREEFALL_START_TRAY"] = "1"
     if getattr(args, "voice", False):
         os.environ["FREEFALL_START_VOICE"] = "1"
+    if getattr(args, "live", False):
+        os.environ["FREEFALL_START_LIVE"] = "1"
     from .ui.app import main as ui_main
 
     return int(ui_main() or 0)
+
+
+def cmd_summon(args) -> int:
+    """Instant hotkey entry point: summon running app & talk, or auto-launch it."""
+    import subprocess
+    from .ui.ipc import send_ctl
+
+    action = "summon_voice" if getattr(args, "voice", False) else "summon"
+    res = send_ctl(action)
+    if res.get("ok"):
+        return 0
+    # App not running yet: launch it detached in floating + talking mode!
+    exe = shutil.which("freefall") or sys.argv[0]
+    flag = "--voice" if getattr(args, "voice", False) else "--live"
+    subprocess.Popen([exe, "app", flag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return 0
 
 
 def cmd_ctl(args) -> int:

@@ -252,6 +252,10 @@ class SettingsDialog(QDialog):
         self.overlay_chk.setChecked(bool(self.prefs.get("show_overlay", False)))
         form.addRow(self.overlay_chk)
 
+        self.auto_tray_chk = QCheckBox("Auto-hide bar to system tray when idle (12s)")
+        self.auto_tray_chk.setChecked(bool(self.prefs.get("auto_hide_tray", True)))
+        form.addRow(self.auto_tray_chk)
+
         self.continuous_chk = QCheckBox("Hands-free continuous listening (keep mic on between commands)")
         self.continuous_chk.setChecked(bool(self.prefs.get("continuous_voice", True)))
         form.addRow(self.continuous_chk)
@@ -338,6 +342,7 @@ class SettingsDialog(QDialog):
         self.prefs["decider"] = self.decider_cb.currentText().strip()
         self.prefs["hide_while_driving"] = self.hide_drive_chk.isChecked()
         self.prefs["show_overlay"] = self.overlay_chk.isChecked()
+        self.prefs["auto_hide_tray"] = self.auto_tray_chk.isChecked()
         self.prefs["continuous_voice"] = self.continuous_chk.isChecked()
         self.prefs["local_commands"] = self.local_chk.isChecked()
         self.prefs["speak_replies"] = self.speak_chk.isChecked()
@@ -395,6 +400,13 @@ class FreefallWindow(QWidget):
         self._confirm_timer = QTimer(self)
         self._confirm_timer.setInterval(1000)
         self._confirm_timer.timeout.connect(self._tick_confirm)
+
+        # Auto-hide to system tray when idle so the floating bar stays out of your way
+        self._current_state = "Idle"
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setSingleShot(True)
+        self._idle_timer.setInterval(12_000)
+        self._idle_timer.timeout.connect(self._auto_hide_if_idle)
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -496,8 +508,9 @@ class FreefallWindow(QWidget):
         cmd_row.addWidget(self.live_btn)
 
         self.input_edit = QLineEdit()
-        self.input_edit.setPlaceholderText("Ask Freefall anything, or type 'scroll down', 'open browser'...")
+        self.input_edit.setPlaceholderText("Ask Freefall anything, or type 'scroll down', 'open X'...")
         self.input_edit.returnPressed.connect(self._submit_text)
+        self.input_edit.textEdited.connect(lambda _: self._bump_idle_timer())
         cmd_row.addWidget(self.input_edit, stretch=1)
 
         run_btn = QPushButton("Run")
@@ -648,10 +661,42 @@ class FreefallWindow(QWidget):
         self.engine.run_text(text)
 
     def _on_state(self, state: str) -> None:
+        self._current_state = state
         self.status_lbl.setText(state)
         color = STATE_COLORS.get(state, "#64748b")
         self.orb.setStyleSheet(f"color: {color}; font-size: 15px;")
         self.tray.setIcon(_make_tray_icon(color))
+        if state in ("Idle", "Done", "Paused"):
+            self._bump_idle_timer()
+        else:
+            self._idle_timer.stop()
+
+    def _bump_idle_timer(self) -> None:
+        if (
+            self.prefs.get("auto_hide_tray", True)
+            and self.isVisible()
+            and not self.engine._voice_on
+            and not self.engine._live_on
+            and self._pending_confirm_id is None
+            and self._active_settings_dlg is None
+            and self._current_state in ("Idle", "Done", "Paused")
+        ):
+            self._idle_timer.start()
+        else:
+            self._idle_timer.stop()
+
+    def _auto_hide_if_idle(self) -> None:
+        if (
+            self.prefs.get("auto_hide_tray", True)
+            and self.isVisible()
+            and not self.engine._voice_on
+            and not self.engine._live_on
+            and self._pending_confirm_id is None
+            and self._active_settings_dlg is None
+            and self._current_state in ("Idle", "Done", "Paused")
+            and not self.input_edit.text().strip()
+        ):
+            self.hide()
 
     def _on_voice_toggled(self, active: bool) -> None:
         self.voice_btn.setProperty("active", active)
@@ -721,12 +766,41 @@ class FreefallWindow(QWidget):
 
     def _toggle_visible(self) -> None:
         if self.isVisible():
+            self._idle_timer.stop()
             self.hide()
         else:
             self.show()
             self.raise_()
             self.activateWindow()
             self.input_edit.setFocus()
+            self._bump_idle_timer()
+
+    def _summon_and_talk(self, prefer: str = "live") -> None:
+        """One-shortcut toggle: bring bar up & start talking, or stop & tuck to tray."""
+        if self.engine._live_on or self.engine._voice_on:
+            self.engine.stop_all()
+            self._idle_timer.stop()
+            self.hide()
+            return
+        self._idle_timer.stop()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        if prefer == "voice":
+            self.engine.toggle_voice(True)
+            return
+        # Prefer Live mode when its API key is present; otherwise use hands-free Voice
+        cfg = self.engine._make_config()
+        live_spec = cfg.live_provider or ""
+        live_vendor = live_spec.partition(":")[0].strip().lower()
+        has_live_key = (
+            (live_vendor in {"openai-realtime", "realtime", "openai"} and bool(cfg.api_key("openai")))
+            or (live_vendor in {"gemini-live", "gemini"} and bool(cfg.api_key("gemini")))
+        )
+        if has_live_key:
+            self.engine.toggle_live(True)
+        else:
+            self.engine.toggle_voice(True)
 
     # ------------------------------------------------------------- IPC bridge
     def _ipc_callback(self, req: dict) -> dict:
@@ -737,12 +811,18 @@ class FreefallWindow(QWidget):
     def _handle_ipc_on_ui(self, action: str, req: dict) -> None:
         if action == "toggle":
             self._toggle_visible()
+        elif action == "summon":
+            self._summon_and_talk("live")
+        elif action == "summon_voice":
+            self._summon_and_talk("voice")
         elif action == "show":
             self.show()
             self.raise_()
             self.activateWindow()
             self.input_edit.setFocus()
+            self._bump_idle_timer()
         elif action == "hide":
+            self._idle_timer.stop()
             self.hide()
         elif action == "voice":
             self.show()
@@ -752,10 +832,23 @@ class FreefallWindow(QWidget):
             self.engine.toggle_live()
         elif action == "stop":
             self.engine.stop_all()
+            self._idle_timer.stop()
+            self.hide()
         elif action == "run" and req.get("text"):
             self.engine.run_text(str(req["text"]))
         elif action == "quit":
             self._quit_app()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape:
+            if self.engine._live_on or self.engine._voice_on:
+                self.engine.stop_all()
+            self._idle_timer.stop()
+            self.hide()
+            event.accept()
+            return
+        self._bump_idle_timer()
+        super().keyPressEvent(event)
 
     # ------------------------------------------------------- drag frameless bar
     def mousePressEvent(self, event) -> None:  # noqa: N802
@@ -796,9 +889,16 @@ def main(argv: list[str] | None = None) -> int:
     tick.timeout.connect(lambda: None)
 
     win = FreefallWindow()
-    win.show()
-    if os.environ.get("FREEFALL_START_VOICE") == "1":
-        win.engine.toggle_voice(True)
+    start_tray = os.environ.get("FREEFALL_START_TRAY") == "1"
+    start_live = os.environ.get("FREEFALL_START_LIVE") == "1"
+    start_voice = os.environ.get("FREEFALL_START_VOICE") == "1"
+    if not start_tray:
+        win.show()
+        win._bump_idle_timer()
+    if start_live:
+        win._summon_and_talk("live")
+    elif start_voice:
+        win._summon_and_talk("voice")
     return app.exec()
 
 

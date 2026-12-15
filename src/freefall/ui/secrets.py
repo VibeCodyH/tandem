@@ -168,6 +168,7 @@ def default_ui_prefs() -> dict[str, Any]:
         "local_commands": True,
         "hide_while_driving": True,
         "show_overlay": False,
+        "auto_hide_tray": True,
     }
 
 
