@@ -296,6 +296,15 @@ def test_energy_vad_end_event_for_voice_loop():
     assert len(ended) == 1 and len(ended[0]) > 0
 
 
+def test_killswitch_reset_allows_subsequent_tasks():
+    ks = KillSwitch()
+    ks.trigger("stop")
+    assert ks.stopped and ks.reason == "stop"
+    ks.reset()
+    assert not ks.stopped and ks.reason is None
+
+
+
 
 
 

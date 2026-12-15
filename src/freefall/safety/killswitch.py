@@ -25,6 +25,12 @@ class KillSwitch:
             self.reason = reason
             self._stopped.set()
 
+    def reset(self) -> None:
+        """Clear a previous stop so a new user-initiated task can run."""
+        self._last_esc = None
+        self.reason = None
+        self._stopped.clear()
+
     @property
     def stopped(self) -> bool:
         return self._stopped.is_set()
