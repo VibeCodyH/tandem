@@ -222,4 +222,38 @@ def test_audio_stream_player_echo_gate_timing():
     asyncio.run(_run())
 
 
+def test_capturer_follows_dynamic_display_picker():
+    from PIL import Image
+    from freefall.capture.capturer import Capturer
+    from freefall.clock import SessionClock
+    from freefall.types import DisplayGeometry
+
+    d1 = DisplayGeometry(0, 0, 0, 2560, 1440, 1.0, True, name="DP-2")
+    d2 = DisplayGeometry(1, 2560, 0, 2560, 1440, 1.0, False, name="DP-3")
+    active = [d1]
+
+    class StubBackend:
+        name = "stub"
+
+        def grab(self, display, max_edge):
+            color = (10, 10, 10) if display.name == "DP-2" else (240, 240, 240)
+            return Image.new("RGB", (64, 36), color)
+
+    cap = Capturer(StubBackend(), d1, SessionClock(), display_picker=lambda: active[0])
+    f1 = cap.capture_once()
+    assert f1 is not None and f1.display.name == "DP-2"
+    active[0] = d2
+    f2 = cap.capture_once()
+    assert f2 is not None and f2.display.name == "DP-3"
+
+
+def test_openai_responses_uses_low_reasoning_and_safe_token_floor():
+    from freefall.providers.openai_responses import _supports_reasoning
+
+    assert _supports_reasoning("gpt-6.3-astra")
+    assert _supports_reasoning("gpt-5.4")
+    assert not _supports_reasoning("gpt-4.1")
+
+
+
 

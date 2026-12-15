@@ -396,7 +396,10 @@ class LiveAgent:
     async def tool_find(self, target: str = "") -> dict:
         f = await self.resolver.find(target, wait_s=0.6)
         if f is None:
-            return {"ok": True, "found": False, "target": target}
+            err = getattr(self.resolver, "last_error", None)
+            if err:
+                await self.s.emit("error", code="grounder", message=f"find({target!r}): {err}")
+            return {"ok": True, "found": False, "target": target, **({"error": err} if err else {})}
         await self.s.emit("ink.draw", shape="circle", params={"x": f.x - 14, "y": f.y - 14, "w": 28, "h": 28}, color="#4285ff", ttl_ms=900)
         return {"ok": True, "found": True, "ref": self._ref(f), "label": f.label, "via": f.via}
 
@@ -408,6 +411,10 @@ class LiveAgent:
             if desc:
                 f = await self.resolver.find(desc)
                 if f is None:
+                    err = getattr(self.resolver, "last_error", None)
+                    if err:
+                        await self.s.emit("error", code="grounder", message=f"grounder({desc!r}): {err}")
+                        return None, f"could not find {desc!r} ({err})"
                     return None, f"could not find {desc!r} on screen"
                 self._ref(f)
             else:

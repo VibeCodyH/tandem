@@ -29,9 +29,11 @@ class Capturer:
         jpeg_quality: int = 70,
         gate: ChangeGate | None = None,
         on_frame: Callable[[Frame], None] | None = None,
+        display_picker: Callable[[], DisplayGeometry] | None = None,
     ):
         self.backend = backend
         self.display = display
+        self.display_picker = display_picker
         self.clock = clock
         self.ring = ring or FrameRing()
         self.fps = fps
@@ -45,6 +47,15 @@ class Capturer:
         self.last_error: str | None = None
 
     def capture_once(self) -> Frame | None:
+        if self.display_picker is not None:
+            try:
+                cur = self.display_picker()
+                if cur is not None and (cur.display_id != self.display.display_id or cur.name != self.display.name):
+                    self.display = cur
+                    # Reset change gate so the new display's first frame is always kept
+                    self.gate._prev = None  # type: ignore[attr-defined]
+            except Exception:
+                pass
         t = self.clock.now()
         t0 = time.monotonic()
         img: Image.Image = self.backend.grab(self.display, self.max_edge)

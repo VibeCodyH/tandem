@@ -524,7 +524,19 @@ class FreefallEngine(QObject):
         ring = FrameRing(cfg.ring_size)
         display = pick_display(cfg.display)
         cap_backend = make_backend("auto", cfg.exclude_bundle_ids)
-        capturer = Capturer(cap_backend, display, clock, ring, fps=1.0, max_edge=cfg.max_edge, jpeg_quality=cfg.jpeg_quality)
+        # When display == 0 (Auto), automatically follow whichever monitor holds
+        # the active window (so opening X on DP-3 while the bar is on DP-2 works!).
+        picker = (lambda: pick_display(0)) if cfg.display == 0 else None
+        capturer = Capturer(
+            cap_backend,
+            display,
+            clock,
+            ring,
+            fps=1.0,
+            max_edge=cfg.max_edge,
+            jpeg_quality=cfg.jpeg_quality,
+            display_picker=picker,
+        )
         self._capturer = capturer
         capturer.start()
 
@@ -638,12 +650,49 @@ class FreefallEngine(QObject):
                     grounder = None
 
             async def ax_q():
-                return query_actionable_elements()
+                # Map AT-SPI2 global desktop elements into the current frame's pixel
+                # coordinates (only elements on the captured display), off-thread.
+                frame = ring.newest()
+                if frame is None:
+                    return None
+                try:
+                    raw_els = await asyncio.wait_for(asyncio.to_thread(query_actionable_elements), timeout=0.35)
+                except Exception:
+                    return None
+                if not raw_els:
+                    return None
+                m = Mapping.for_frame(frame)
+                sx = frame.width / max(1.0, m.width_pt)
+                sy = frame.height / max(1.0, m.height_pt)
+                mapped: list[dict] = []
+                for el in raw_els:
+                    cx = float(el["x"]) + float(el["w"]) / 2.0
+                    cy = float(el["y"]) + float(el["h"]) / 2.0
+                    if m.to_shot(cx, cy) is None:
+                        continue
+                    mapped.append(
+                        {
+                            "role": el["role"],
+                            "title": el["title"],
+                            "x": (float(el["x"]) - m.origin_x) * sx,
+                            "y": (float(el["y"]) - m.origin_y) * sy,
+                            "w": float(el["w"]) * sx,
+                            "h": float(el["h"]) * sy,
+                        }
+                    )
+                return mapped or None
 
-            resolver = Resolver(ax_q, grounder, ring.newest, chooser=decider)
+            # When a vision grounder is available, use it directly on Linux so
+            # AT-SPI2 never wastes 1.5s or false-matches Qt/tray widgets instead
+            # of browser/web UI (e.g. X.com Notifications vs system tray).
+            resolver = Resolver(None if grounder is not None else ax_q, grounder, ring.newest, chooser=decider)
             agent = LiveAgent(session, rt_backend, resolver, decider)
             await agent.start()
-            self.log_line.emit(f"Live mode ON ({rt_backend.name}) — watching {display.name or 'screen'} & listening continuously")
+            g_name = grounder.name if grounder else "none (AX only)"
+            self.log_line.emit(
+                f"Live mode ON ({rt_backend.name}, grounder={g_name}) — watching "
+                f"{'active display' if picker else (display.name or 'screen')} & listening"
+            )
             self.state_changed.emit("Listening")
 
             async for chunk, rate in mic_chunks(rate=16000, chunk_ms=40):

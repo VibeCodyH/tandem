@@ -189,8 +189,8 @@ def query_actionable_elements(target_app: str | None = None, max_elements: int =
                         {
                             "role": d.role,
                             "title": d.title or d.description or d.value,
-                            "x": d.x + d.w / 2.0,
-                            "y": d.y + d.h / 2.0,
+                            "x": d.x,
+                            "y": d.y,
                             "w": d.w,
                             "h": d.h,
                         }

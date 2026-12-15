@@ -162,7 +162,7 @@ class ProviderGrounder:
         msgs = [Message("system", "You are a GUI grounding model. Output one command line only."), Message("user", prompt)]
         text = ""
         self.calls += 1
-        async for chunk in self.provider.stream(msgs, images=[frame], max_tokens=60):
+        async for chunk in self.provider.stream(msgs, images=[frame], max_tokens=400):
             text += chunk
         t = getattr(self.provider, "timing", None)
         self.input_tokens += getattr(t, "input_tokens", 0) or 0
@@ -175,6 +175,14 @@ class ProviderGrounder:
                 p = parse_line(line, width=frame.width, height=frame.height)
             if isinstance(p, Command) and p.verb in POINTER and "x" in p.args:
                 return int(p.args["x"]), int(p.args["y"])
+        # Lenient fallback if the model returned bare "X, Y" or "(X, Y)"
+        m = re.search(r"\b(\d{1,4})\s*[, ]\s*(\d{1,4})\b", text)
+        if m:
+            x, y = int(m.group(1)), int(m.group(2))
+            if grid and 0 <= x <= GRID and 0 <= y <= GRID:
+                return int(round(x * frame.width / GRID)), int(round(y * frame.height / GRID))
+            if 0 <= x < frame.width and 0 <= y < frame.height:
+                return x, y
         return None
 
 
@@ -198,6 +206,7 @@ class Resolver:
         self.frame = frame
         self.chooser = chooser  # a Decider; None disables the choice tier
         self.max_choices = max_choices
+        self.last_error: str | None = None
         self.stats = {"ax": 0, "ax_choice": 0, "grounder": 0, "miss": 0}
 
     def _found(self, c: dict, via: str, t0: float, score: float) -> Found:
@@ -260,8 +269,10 @@ class Resolver:
         frame = self.frame()
         if self.grounder is not None and frame is not None:
             try:
-                pt = await asyncio.wait_for(self.grounder.locate(target, frame), 15)
-            except Exception:
+                self.last_error = None
+                pt = await asyncio.wait_for(self.grounder.locate(target, frame), 20)
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"[:200]
                 pt = None
             if pt:
                 self.stats["grounder"] += 1
