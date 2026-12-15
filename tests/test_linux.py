@@ -206,3 +206,20 @@ def test_open_command_and_decisive_local_open():
     assert not r3.matched
 
 
+def test_audio_stream_player_echo_gate_timing():
+    import asyncio
+    from freefall.audio.sources import AudioStreamPlayer
+
+    async def _run():
+        p = AudioStreamPlayer(rate=24000, echo_tail_s=0.3)
+        assert not p.is_playing
+        # 24000 samples * 2 bytes = 1.0s of PCM16
+        p.write(b"\x00\x00" * 2400)  # 0.1s chunk
+        assert p.is_playing
+        await p.close()
+        assert not p.is_playing
+
+    asyncio.run(_run())
+
+
+

@@ -182,13 +182,7 @@ async def play_pcm(pcm: bytes, rate: int = 24000) -> None:
     """Play mono PCM16LE bytes asynchronously via PipeWire/PulseAudio/ALSA."""
     if not pcm:
         return
-    cmd = None
-    if shutil.which("pw-play"):
-        cmd = ["pw-play", "--format", "s16", "--rate", str(rate), "--channels", "1", "--raw", "-"]
-    elif shutil.which("paplay"):
-        cmd = ["paplay", "--raw", "--format=s16le", f"--rate={rate}", "--channels=1"]
-    elif shutil.which("aplay"):
-        cmd = ["aplay", "-q", "-f", "S16_LE", "-r", str(rate), "-c", "1", "-t", "raw", "-"]
+    cmd = _linux_play_cmd(rate)
     if not cmd:
         return
     proc = await asyncio.create_subprocess_exec(
@@ -202,6 +196,121 @@ async def play_pcm(pcm: bytes, rate: int = 24000) -> None:
     except Exception:
         if proc.returncode is None:
             proc.kill()
+
+
+def _linux_play_cmd(rate: int) -> list[str] | None:
+    if shutil.which("pw-play"):
+        return ["pw-play", "--format", "s16", "--rate", str(rate), "--channels", "1", "--raw", "-"]
+    if shutil.which("paplay"):
+        return ["paplay", "--raw", "--format=s16le", f"--rate={rate}", "--channels=1"]
+    if shutil.which("aplay"):
+        return ["aplay", "-q", "-f", "S16_LE", "-r", str(rate), "-c", "1", "-t", "raw", "-"]
+    return None
+
+
+class AudioStreamPlayer:
+    """Persistent gapless PCM16LE player for Live mode voice output.
+
+    Streams all chunks sequentially into ONE `pw-play` / `paplay` process
+    (avoiding overlapping subprocesses) and tracks `is_playing` (including an
+    acoustic echo tail) so the microphone can be gated while the agent speaks.
+    """
+
+    def __init__(self, rate: int = 24000, *, echo_tail_s: float = 0.65) -> None:
+        self.rate = rate
+        self.echo_tail_s = echo_tail_s
+        self._q: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._task: asyncio.Task | None = None
+        self._proc: asyncio.subprocess.Process | None = None
+        self._playing_until = 0.0
+
+    @property
+    def is_playing(self) -> bool:
+        import time
+
+        return time.monotonic() < self._playing_until
+
+    def start(self) -> "AudioStreamPlayer":
+        if self._task is None:
+            self._task = asyncio.create_task(self._writer())
+        return self
+
+    def write(self, pcm: bytes) -> None:
+        import time
+
+        if not pcm:
+            return
+        dur = len(pcm) / float(self.rate * 2)
+        now = time.monotonic()
+        base = max(now, self._playing_until - self.echo_tail_s)
+        self._playing_until = base + dur + self.echo_tail_s
+        self._q.put_nowait(pcm)
+
+    def clear(self) -> None:
+        while not self._q.empty():
+            try:
+                self._q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+    async def _spawn(self) -> asyncio.subprocess.Process | None:
+        cmd = _linux_play_cmd(self.rate)
+        if not cmd:
+            return None
+        return await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+
+    async def _writer(self) -> None:
+        try:
+            while True:
+                chunk = await self._q.get()
+                if chunk is None:
+                    break
+                if self._proc is None or self._proc.returncode is not None:
+                    self._proc = await self._spawn()
+                if self._proc is None or self._proc.stdin is None:
+                    continue
+                try:
+                    self._proc.stdin.write(chunk)
+                    await self._proc.stdin.drain()
+                except Exception:
+                    self._proc = None
+        except asyncio.CancelledError:
+            pass
+        finally:
+            await self._kill_proc()
+
+    async def _kill_proc(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                    await asyncio.wait_for(proc.wait(), timeout=0.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+    async def close(self) -> None:
+        self.clear()
+        self._q.put_nowait(None)
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+        await self._kill_proc()
+        self._playing_until = 0.0
 
 
 def speak_text(text: str) -> None:

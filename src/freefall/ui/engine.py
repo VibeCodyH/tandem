@@ -15,7 +15,7 @@ from ..act.ax import element_chain, query_actionable_elements
 from ..act.executor import Executor
 from ..act.interrupt import UserInputMonitor
 from ..act.mapping import Mapping
-from ..audio.sources import mic_chunks, pcm_rms, play_pcm, resample, speak_text
+from ..audio.sources import AudioStreamPlayer, mic_chunks, pcm_rms, resample, speak_text
 from ..audio.stt import make_stt
 from ..audio.vad import EnergyVAD
 from ..brain import Brain, BrainConfig
@@ -529,6 +529,8 @@ class FreefallEngine(QObject):
         capturer.start()
 
         engine = self
+        player = AudioStreamPlayer(rate=24000, echo_tail_s=0.65).start()
+        tool_busy = False
 
         class _LocalLiveSession:
             """Minimal Session adapter so LiveAgent runs locally inside the desktop app."""
@@ -547,48 +549,61 @@ class FreefallEngine(QObject):
                     engine.say_received.emit(str(data["text"]))
                     engine.log_line.emit(f"Live: {data['text']}")
                 elif kind == "live.transcript" and data.get("text"):
-                    engine.transcript_updated.emit(str(data["text"]))
+                    role = data.get("role", "")
+                    text = str(data["text"]).strip()
+                    if role == "user" and text:
+                        engine.transcript_updated.emit(text)
+                    if data.get("final") and text:
+                        who = "You" if role == "user" else "Freefall"
+                        engine.log_line.emit(f"{who}: {text}")
+                elif kind == "error" and data.get("message"):
+                    engine.log_line.emit(f"Live error: {data['message']}")
                 elif kind == "computer.label.updated" and data.get("label"):
                     engine.state_changed.emit(str(data["label"]))
 
             async def emit_media(self, kind: int, payload: bytes) -> None:
                 if kind == 3 and payload:
-                    asyncio.create_task(play_pcm(payload, 24000))
+                    player.write(payload)
 
             async def label(self, value: str) -> None:
                 engine.state_changed.emit(value)
 
             async def live_act(self, lines: list[str]) -> list[str]:
+                nonlocal tool_busy
                 from ..commands import parse_line
 
-                frame = ring.newest()
-                if not frame:
-                    return ["error: no screen frame yet"]
-                exec_backend = engine._get_live_backend() if live_mode else DryRunBackend()
+                tool_busy = True
+                try:
+                    frame = ring.newest()
+                    if not frame:
+                        return ["error: no screen frame yet"]
+                    exec_backend = engine._get_live_backend() if live_mode else DryRunBackend()
 
-                def on_target(gx: float, gy: float, raw: str, is_live: bool) -> None:
-                    engine.overlay_target.emit(gx, gy, raw if is_live else f"[dry] {raw}", "#22c55e" if is_live else "#38bdf8")
+                    def on_target(gx: float, gy: float, raw: str, is_live: bool) -> None:
+                        engine.overlay_target.emit(gx, gy, raw if is_live else f"[dry] {raw}", "#22c55e" if is_live else "#38bdf8")
 
-                ex = _OverlayExecutor(exec_backend, clock, engine._killswitch, live=live_mode, on_target=on_target)
-                decider = get_decider("local", cfg)
-                gate = SafetyGate(decider, confirm=engine._confirm_ui, live=live_mode)
-                done: list[str] = []
-                for line in lines:
-                    cmd = parse_line(line, width=frame.width, height=frame.height)
-                    if not hasattr(cmd, "verb"):
-                        done.append(f"invalid: {line}")
-                        continue
-                    v = await gate.check(cmd, frame)
-                    if v.action == "deny":
-                        done.append(f"denied: {line}")
-                        break
-                    r = await ex.execute(cmd, frame)
-                    if r.error:
-                        done.append(f"error: {r.error}")
-                        break
-                    engine.log_line.emit(f"Live act: {cmd.raw}")
-                    done.append(cmd.raw)
-                return done
+                    ex = _OverlayExecutor(exec_backend, clock, engine._killswitch, live=live_mode, on_target=on_target)
+                    decider = get_decider("local", cfg)
+                    gate = SafetyGate(decider, confirm=engine._confirm_ui, live=live_mode)
+                    done: list[str] = []
+                    for line in lines:
+                        cmd = parse_line(line, width=frame.width, height=frame.height)
+                        if not hasattr(cmd, "verb"):
+                            done.append(f"invalid: {line}")
+                            continue
+                        v = await gate.check(cmd, frame)
+                        if v.action == "deny":
+                            done.append(f"denied: {line}")
+                            break
+                        r = await ex.execute(cmd, frame)
+                        if r.error:
+                            done.append(f"error: {r.error}")
+                            break
+                        engine.log_line.emit(f"Live act: {cmd.raw}")
+                        done.append(cmd.raw)
+                    return done
+                finally:
+                    tool_busy = False
 
             async def start(self, text: str) -> dict:
                 await engine._run_text_coro(text)
@@ -634,6 +649,14 @@ class FreefallEngine(QObject):
             async for chunk, rate in mic_chunks(rate=16000, chunk_ms=40):
                 if not self._live_on:
                     break
+                # Acoustic echo guard: mute desk mic while agent voice is playing
+                # (+ echo tail) or while a tool is running, so the realtime model
+                # NEVER hears its own speaker output and talks to itself.
+                if player.is_playing or tool_busy:
+                    self.mic_level.emit(0.0)
+                    pcm24 = bytes(len(resample(chunk, rate, 24000)))
+                    agent.feed_audio(pcm24)
+                    continue
                 self.mic_level.emit(pcm_rms(chunk))
                 agent.feed_audio(resample(chunk, rate, 24000))
         except asyncio.CancelledError:
@@ -643,6 +666,7 @@ class FreefallEngine(QObject):
             self.error_occurred.emit(f"Live mode failed ({cfg.live_provider}): {exc}")
             self.state_changed.emit("Error")
         finally:
+            await player.close()
             if agent is not None:
                 try:
                     await agent.close()
