@@ -59,7 +59,7 @@ def _vendor_has_key(cfg: Config, spec: str) -> bool:
         return cfg.api_key("typesafe") is not None
     if vendor == "structured":
         return _vendor_has_key(cfg, rest)
-    if vendor in {"ollama", "lmstudio", "vllm", "openai-compatible"}:
+    if vendor in {"ollama", "lmstudio", "vllm", "openai-compatible", "codex", "claude-cli", "gemini-cli"}:
         return True
     key_vendor = {
         "claude": "anthropic", "google": "gemini", "gemini-live": "gemini", "gemini-computer-use": "gemini",

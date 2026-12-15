@@ -1,13 +1,12 @@
 -- Tandem Linux — Hyprland v0.56+ Lua hover (floating+pinned) rules & bindings
 -- Paste into ~/.config/hypr/hyprland.lua (or dofile this file).
 
--- 1. Floating & pinned frosted glass pill (real Hyprland backdrop blur, never tiles)
+-- 1. Floating & pinned frosted glass pill (real Hyprland backdrop blur; Tandem manages anchor position)
 hl.window_rule({
     name        = "tandem-bar",
     match       = { title = "^Tandem$" },
     float       = true,
     pin         = true,
-    move        = "(monitor_w-window_w)/2 28",
     rounding    = 20,
     border_size = 0,
 })

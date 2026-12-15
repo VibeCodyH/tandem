@@ -8,7 +8,9 @@ import re
 import httpx
 
 from ..config import Config
+from .claude_cli import claude_cli_available
 from .codex import codex_available
+from .gemini_cli import gemini_cli_available
 
 # Curated 2026 frontier presets (shown immediately before or alongside live API fetch)
 CURATED_PLANNER_MODELS: list[str] = [
@@ -21,6 +23,10 @@ CURATED_PLANNER_MODELS: list[str] = [
     "openai:gpt-4.1",
     "codex:gpt-6.3-astra",
     "codex:default",
+    "claude-cli:sonnet",
+    "claude-cli:opus",
+    "claude-cli:haiku",
+    "gemini-cli:default",
     "gemini:gemini-4-neon",
     "gemini:gemini-4-neon-fast",
     "gemini:gemini-3.5-flash-lite",
@@ -187,6 +193,10 @@ async def discover_models(cfg: Config) -> dict[str, list[str]]:
 
     if codex_available():
         planner.extend(["codex:gpt-6.3-astra", "codex:default"])
+    if claude_cli_available():
+        planner.extend(["claude-cli:sonnet", "claude-cli:opus", "claude-cli:haiku"])
+    if gemini_cli_available():
+        planner.extend(["gemini-cli:default"])
 
     if not isinstance(res[0], Exception):
         p, lv = res[0]

@@ -657,7 +657,7 @@ class TandemEngine(QObject):
                 try:
                     vendor = split_spec(g_spec)[0]
                     key_vendor = {"gemini-computer-use": "gemini", "claude": "anthropic", "google": "gemini"}.get(vendor, vendor)
-                    if vendor in {"codex", "ollama", "lmstudio", "vllm"} or cfg.api_key(key_vendor):
+                    if vendor in {"codex", "claude-cli", "gemini-cli", "ollama", "lmstudio", "vllm"} or cfg.api_key(key_vendor):
                         grounder = ProviderGrounder(g_spec, cfg)
                         break
                 except Exception:

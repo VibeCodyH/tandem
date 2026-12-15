@@ -294,6 +294,38 @@ def is_tandem_window_floating() -> bool:
     return False
 
 
+def get_tandem_window_pos() -> tuple[int, int] | None:
+    """Read the Tandem window's exact global (x, y) position from Hyprland."""
+    if not (os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl")):
+        return None
+    raw = _run_text(["hyprctl", "-j", "clients"])
+    if not raw:
+        return None
+    try:
+        for c in json.loads(raw):
+            if str(c.get("title", "")) == "Tandem":
+                at = c.get("at")
+                if isinstance(at, list) and len(at) == 2:
+                    return int(at[0]), int(at[1])
+    except Exception:
+        return None
+    return None
+
+
+def move_tandem_window(x: int, y: int) -> bool:
+    """Move the floating Tandem window to exact global (x, y) coordinates on Hyprland."""
+    if not (os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl")):
+        return False
+    ix, iy = int(round(x)), int(round(y))
+    r = _run_text(
+        ["hyprctl", "dispatch", f"hl.dsp.window.move({{ exact = true, x = {ix}, y = {iy}, window = 'title:^Tandem$' }})"]
+    )
+    if r and r.strip() == "ok":
+        return True
+    r2 = _run_text(["hyprctl", "dispatch", f"movewindowpixel exact {ix} {iy},title:^Tandem$"])
+    return bool(r2 and r2.strip() == "ok")
+
+
 def focus_last_window() -> None:
     """Return focus to the previous non-Tandem window on Hyprland."""
     if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):

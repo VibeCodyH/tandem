@@ -15,7 +15,7 @@ import sys
 import time
 from typing import Any
 
-from ..capture.displays import list_displays
+from ..capture.displays import get_tandem_window_pos, list_displays, move_tandem_window, pick_display
 from ..config import load_config
 from ..providers.discovery import CURATED_LIVE_MODELS, CURATED_PLANNER_MODELS
 from .engine import TandemEngine
@@ -425,6 +425,15 @@ class CircleIconButton(QPushButton):
                 bg = QColor(239, 68, 68, 48 if self._hovered else 24)
                 border_col = QColor(248, 113, 113, 75 if self._hovered else 42)
                 fg = QColor("#fca5a5" if self._hovered else "#f87171")
+        elif self.kind == "anchor":
+            if self._active:
+                bg = QColor(22, 163, 74, 215 if not self._hovered else 245)
+                border_col = QColor(74, 222, 128, 195)
+                fg = QColor("#ffffff")
+            else:
+                bg = QColor(255, 255, 255, 28 if self._hovered else 14)
+                border_col = QColor(255, 255, 255, 42 if self._hovered else 24)
+                fg = QColor("#e2e8f0" if self._hovered else "#94a3b8")
         else:
             bg = QColor(255, 255, 255, 26 if self._hovered else 0)
             border_col = QColor(255, 255, 255, 30 if self._hovered else 0)
@@ -448,6 +457,18 @@ class CircleIconButton(QPushButton):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(fg)
             p.drawRoundedRect(QRectF(cx - 5.0, cy - 5.0, 10.0, 10.0), 2.6, 2.6)
+        elif self.kind == "anchor":
+            # Crisp minimalist vector anchor icon
+            pen = QPen(fg, 1.65, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            # Top ring
+            p.drawEllipse(QRectF(cx - 2.2, cy - 7.5, 4.4, 4.4))
+            # Vertical shank + horizontal stock
+            p.drawLine(int(cx), int(cy - 3.0), int(cx), int(cy + 6.8))
+            p.drawLine(int(cx - 3.8), int(cy - 0.6), int(cx + 3.8), int(cy - 0.6))
+            # Curved fluke arc at bottom
+            p.drawArc(QRectF(cx - 6.2, cy - 2.0, 12.4, 8.8), 195 * 16, 150 * 16)
         else:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(fg)
@@ -738,6 +759,12 @@ class TandemWindow(QWidget):
         self.stop_btn.clicked.connect(self._on_stop_clicked)
         row.addWidget(self.stop_btn)
 
+        self.anchor_btn = CircleIconButton("anchor", size=32)
+        self.anchor_btn.set_active(bool(self.prefs.get("anchor_enabled", False)))
+        self._refresh_anchor_tooltip()
+        self.anchor_btn.clicked.connect(self._toggle_anchor)
+        row.addWidget(self.anchor_btn)
+
         self.more_btn = CircleIconButton("more", size=28)
         self.more_btn.setToolTip("Model, Mode & Settings")
         self.more_btn.clicked.connect(self._show_more_menu)
@@ -880,7 +907,7 @@ class TandemWindow(QWidget):
             h += 22
         if self.confirm_frame.isVisible():
             h += 48
-        self.setFixedSize(560, h)
+        self.setFixedSize(596, h)
         self.update()
 
     def _connect_signals(self) -> None:
@@ -965,6 +992,60 @@ class TandemWindow(QWidget):
         save_ui_prefs(self.prefs)
         self.engine.update_prefs(self.prefs)
         self._set_substatus("Mode: Drive" if mode == "drive" else "Mode: Dry-run (preview)")
+
+    def _refresh_anchor_tooltip(self) -> None:
+        if self.prefs.get("anchor_enabled"):
+            ax, ay = self.prefs.get("anchor_x"), self.prefs.get("anchor_y")
+            self.anchor_btn.setToolTip(f"Anchored at ({ax}, {ay}) — click to unanchor")
+        else:
+            self.anchor_btn.setToolTip("Anchor Tandem here (always open in this spot)")
+
+    def _toggle_anchor(self) -> None:
+        if self.prefs.get("anchor_enabled"):
+            self.prefs["anchor_enabled"] = False
+            self.anchor_btn.set_active(False)
+            save_ui_prefs(self.prefs)
+            self._refresh_anchor_tooltip()
+            self._set_substatus("Unanchored (opens top-center)")
+            return
+        pos = get_tandem_window_pos()
+        if pos is not None:
+            ax, ay = pos
+        else:
+            p = self.pos()
+            ax, ay = p.x(), p.y()
+        self.prefs["anchor_enabled"] = True
+        self.prefs["anchor_x"] = int(ax)
+        self.prefs["anchor_y"] = int(ay)
+        self.anchor_btn.set_active(True)
+        save_ui_prefs(self.prefs)
+        self._refresh_anchor_tooltip()
+        self._set_substatus(f"Anchored at ({ax}, {ay})")
+
+    def _apply_saved_or_default_position(self) -> None:
+        if self.prefs.get("anchor_enabled") and self.prefs.get("anchor_x") is not None and self.prefs.get("anchor_y") is not None:
+            ax, ay = int(self.prefs["anchor_x"]), int(self.prefs["anchor_y"])
+            if not move_tandem_window(ax, ay):
+                self.move(ax, ay)
+            return
+        # Default: top-center of the active display
+        try:
+            d = pick_display(0)
+            tx = int(round(d.x + (d.width_pt - self.width()) / 2.0))
+            ty = int(round(d.y + 28))
+            if not move_tandem_window(tx, ty):
+                self.move(tx, ty)
+            return
+        except Exception:
+            pass
+        self._position_top_center()
+
+    def _show_and_position(self) -> None:
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        # Schedule right after Hyprland maps the floating window so exact move lands cleanly
+        QTimer.singleShot(35, self._apply_saved_or_default_position)
 
     def _position_top_center(self) -> None:
         screen = QApplication.primaryScreen()
@@ -1150,9 +1231,7 @@ class TandemWindow(QWidget):
             self._idle_timer.stop()
             self.hide()
         else:
-            self.show()
-            self.raise_()
-            self.activateWindow()
+            self._show_and_position()
             self.input_edit.setFocus()
             self._bump_idle_timer()
 
@@ -1164,9 +1243,7 @@ class TandemWindow(QWidget):
             return
         self._idle_timer.stop()
         self.input_edit.clear()
-        self.show()
-        self.raise_()
-        self.activateWindow()
+        self._show_and_position()
         if prefer == "live":
             self.engine.toggle_live(True)
         else:
@@ -1234,7 +1311,17 @@ class TandemWindow(QWidget):
             event.accept()
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        was_dragging = self._drag_pos is not None
         self._drag_pos = None
+        # If already anchored, dragging to a new spot automatically updates the anchor
+        if was_dragging and self.prefs.get("anchor_enabled"):
+            pos = get_tandem_window_pos()
+            if pos is not None:
+                self.prefs["anchor_x"], self.prefs["anchor_y"] = pos
+            else:
+                self.prefs["anchor_x"], self.prefs["anchor_y"] = self.pos().x(), self.pos().y()
+            save_ui_prefs(self.prefs)
+            self._refresh_anchor_tooltip()
 
     def _quit_app(self) -> None:
         self._anim_timer.stop()

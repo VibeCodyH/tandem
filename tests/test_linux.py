@@ -304,6 +304,18 @@ def test_killswitch_reset_allows_subsequent_tasks():
     assert not ks.stopped and ks.reason is None
 
 
+def test_subscription_cli_providers_registered():
+    from tandem.providers import get_provider
+    from tandem.providers.claude_cli import ClaudeCLIProvider
+    from tandem.providers.codex import CodexProvider
+    from tandem.providers.gemini_cli import GeminiCLIProvider
+
+    assert isinstance(get_provider("codex:gpt-6.3-astra", Config()), CodexProvider)
+    assert isinstance(get_provider("claude-cli:sonnet", Config()), ClaudeCLIProvider)
+    assert isinstance(get_provider("gemini-cli:default", Config()), GeminiCLIProvider)
+
+
+
 
 
 

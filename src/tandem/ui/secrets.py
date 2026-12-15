@@ -173,6 +173,9 @@ def default_ui_prefs() -> dict[str, Any]:
         "hide_while_driving": True,
         "show_overlay": False,
         "auto_hide_tray": True,
+        "anchor_enabled": False,
+        "anchor_x": None,
+        "anchor_y": None,
     }
 
 
