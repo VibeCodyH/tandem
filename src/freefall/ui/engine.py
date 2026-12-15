@@ -449,7 +449,7 @@ class FreefallEngine(QObject):
             self.state_changed.emit("Error")
             return
 
-        vad = EnergyVAD(threshold=0.011, silence_ms=520, min_speech_ms=200)
+        vad = EnergyVAD(rate=16000, margin_db=9.0, min_db=-42.0, start_ms=90, hangover_ms=520, noise_db=-42.0)
         self.log_line.emit(f"Listening ({stt.name}) — speak naturally")
         self.state_changed.emit("Listening")
 
@@ -462,7 +462,8 @@ class FreefallEngine(QObject):
                     self.mic_level.emit(0.0)
                     continue
                 self.mic_level.emit(pcm_rms(chunk))
-                utterance = vad.feed(chunk, rate)
+                events = vad.feed(chunk)
+                utterance = next((ev.pcm for ev in events if ev.kind == "end" and ev.pcm), None)
                 if utterance is None:
                     continue
                 self.state_changed.emit("Thinking")

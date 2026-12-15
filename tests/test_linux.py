@@ -274,6 +274,26 @@ def test_combined_all_displays_mapping():
     assert 3830 <= gx2 <= 3850 and 715 <= gy2 <= 725  # center of DP-3
 
 
+def test_energy_vad_end_event_for_voice_loop():
+    import struct
+    from freefall.audio.vad import EnergyVAD
+
+    vad = EnergyVAD(rate=16000, margin_db=9.0, min_db=-42.0, start_ms=90, hangover_ms=520, noise_db=-42.0)
+    quiet = struct.pack("<480h", *([20] * 480))  # 30ms quiet
+    loud = struct.pack("<480h", *([12000 if i % 2 == 0 else -12000 for i in range(480)]))  # 30ms speech
+    ended = []
+    for _ in range(5):
+        vad.feed(quiet)
+    for _ in range(10):
+        vad.feed(loud)
+    for _ in range(25):
+        for ev in vad.feed(quiet):
+            if ev.kind == "end":
+                ended.append(ev.pcm)
+    assert len(ended) == 1 and len(ended[0]) > 0
+
+
+
 
 
 
