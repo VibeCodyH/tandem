@@ -54,7 +54,11 @@ class OpenAITranscription:
         resp = await client(self.base_url).post(
             f"{self.base_url}/audio/transcriptions",
             headers=headers,
-            data={"model": self.model, "response_format": "json"},
+            data={
+                "model": self.model,
+                "response_format": "json",
+                "prompt": "Desktop voice commands: open X, open YouTube, open Reddit, open Brave, click notifications, scroll down, scroll up, copy, paste, new tab, close tab.",
+            },
             files={"file": ("audio.wav", pcm_to_wav(pcm, rate), "audio/wav")},
             timeout=httpx.Timeout(30.0),
         )

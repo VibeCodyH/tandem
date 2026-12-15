@@ -117,10 +117,14 @@ def try_local_command(text: str, backend, *, dry_run: bool = False) -> LocalComm
     cleaned = _clean_utterance(raw)
     low = cleaned.lower()
 
-    # 1. Open / go to website, URL, or app (e.g. "open X", "open youtube", "go to reddit.com", "open brave")
-    m = re.match(r"^(?:please\s+)?(?:open|launch|go\s+to|visit)\s+(?:up\s+)?(.+)$", low)
+    # 1. Open / go to website, URL, or app (also catch common STT no-space merges like "Openx")
+    m = re.match(r"^(?:please\s+)?(?:open|launch|go\s+to|visit)(?:\s+(?:up\s+)?|\b)(.+)$", low)
+    if not m:
+        m = re.match(r"^open(x|twitter|youtube|reddit|github|gmail|google|brave|discord|terminal|files|spotify|slack|chrome|firefox)$", low)
     if m:
         target = m.group(1).strip()
+        if target in {"ex", "eggs", "acts"}:
+            target = "x"
         # Only short-circuit simple open requests (not multi-step "open X and post ...")
         if not re.search(r"\b(and|then|to\s+find|to\s+search|for\s+me)\b", target):
             res = _open_direct(target, dry_run)

@@ -4,7 +4,7 @@ from __future__ import annotations
 try:
     from PySide6 import QtCore, QtGui, QtWidgets
     from PySide6.QtCore import QObject, QRectF, Qt, QTimer, Signal
-    from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPen, QPixmap
+    from PySide6.QtGui import QAction, QColor, QConicalGradient, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
     from PySide6.QtWidgets import (
         QApplication,
         QCheckBox,
@@ -29,7 +29,7 @@ try:
 except ImportError:
     from PyQt6 import QtCore, QtGui, QtWidgets
     from PyQt6.QtCore import QObject, QRectF, Qt, QTimer, pyqtSignal as Signal
-    from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPen, QPixmap
+    from PyQt6.QtGui import QAction, QColor, QConicalGradient, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
     from PyQt6.QtWidgets import (
         QApplication,
         QCheckBox,
@@ -64,9 +64,12 @@ __all__ = [
     "Signal",
     "QAction",
     "QColor",
+    "QConicalGradient",
     "QFont",
     "QIcon",
+    "QLinearGradient",
     "QPainter",
+    "QPainterPath",
     "QPen",
     "QPixmap",
     "QApplication",

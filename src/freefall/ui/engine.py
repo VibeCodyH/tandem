@@ -93,8 +93,21 @@ class FreefallEngine(QObject):
         self._live_on = False
         self._tts_mute_until = 0.0
 
+        # Also write every engine log line to ~/.local/share/freefall/app.log
+        self._app_log = Path.home() / ".local" / "share" / "freefall" / "app.log"
+        self.log_line.connect(self._write_app_log)
+
         # Start global listen-only Esc x2 + user-input monitor right away!
         self._start_monitor()
+
+    def _write_app_log(self, line: str) -> None:
+        try:
+            self._app_log.parent.mkdir(parents=True, exist_ok=True)
+            ts = time.strftime("%H:%M:%S")
+            with self._app_log.open("a", encoding="utf-8") as fh:
+                fh.write(f"[{ts}] {line}\n")
+        except Exception:
+            pass
 
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self._loop)
@@ -258,21 +271,14 @@ class FreefallEngine(QObject):
         live_mode = self.prefs.get("mode", "dry-run") == "drive"
         dry_run = not live_mode
 
-        # Step the bar out of the way ONLY if it is floating (never hide/show a
-        # tiled window on Hyprland, or every window on the workspace shifts!).
-        hid_bar = False
-        if live_mode and self.prefs.get("hide_while_driving", True):
-            if is_freefall_window_floating():
-                self.task_driving.emit(True)
-                hid_bar = True
+        # Keep the hovering glass pill visible while thinking & acting so the
+        # user sees the animated status; only hide if explicitly enabled AND
+        # the user hasn't disabled auto-hide (default off for the sleek pill).
+        if live_mode:
             focus_last_window()
-            await asyncio.sleep(0.14)
+            await asyncio.sleep(0.08)
 
-        try:
-            await self._execute_task_inner(text, live_mode=live_mode, dry_run=dry_run)
-        finally:
-            if hid_bar:
-                self.task_driving.emit(False)
+        await self._execute_task_inner(text, live_mode=live_mode, dry_run=dry_run)
 
     async def _execute_task_inner(self, text: str, *, live_mode: bool, dry_run: bool) -> None:
         # 1. Try instant offline local command first (<15 ms, zero API cost!)

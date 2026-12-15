@@ -193,10 +193,13 @@ def test_open_command_and_decisive_local_open():
     label2, argv2 = resolve_open_target("reddit.com/r/linux")
     assert label2 == "https://reddit.com/r/linux" and argv2
 
-    # Instant offline local commands handle "open X" and "google ..." with zero questions
+    # Instant offline local commands handle "open X", STT no-space "Openx", and "google ..."
     dry = DryRunBackend()
     r = try_local_command("open X", dry, dry_run=True)
     assert r.matched and "https://x.com" in r.summary
+
+    r_nospace = try_local_command("Openx", dry, dry_run=True)
+    assert r_nospace.matched and "https://x.com" in r_nospace.summary
 
     r2 = try_local_command("google herniated disc recovery", dry, dry_run=True)
     assert r2.matched and "google.com/search?q=herniated+disc+recovery" in r2.summary

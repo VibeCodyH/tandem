@@ -1,14 +1,15 @@
 -- Freefall Linux — Hyprland v0.56+ Lua hover (floating+pinned) rules & bindings
 -- Paste into ~/.config/hypr/hyprland.lua (or dofile this file).
 
--- 1. Floating & pinned command/voice bar (hovers over other windows, never tiles)
+-- 1. Floating & pinned frosted glass pill (real Hyprland backdrop blur, never tiles)
 hl.window_rule({
-    name    = "freefall-bar",
-    match   = { title = "^Freefall$" },
-    float   = true,
-    pin     = true,
-    move    = "(monitor_w-window_w)/2 28",
-    no_blur = true,
+    name        = "freefall-bar",
+    match       = { title = "^Freefall$" },
+    float       = true,
+    pin         = true,
+    move        = "(monitor_w-window_w)/2 28",
+    rounding    = 28,
+    border_size = 0,
 })
 
 -- 2. Transparent click-through visual companion overlay (never steals focus)

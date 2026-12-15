@@ -1,35 +1,43 @@
 """Freefall Linux Desktop App (Qt6).
 
-An ultra-clean, compact hovering glass pill (text box + mic + stop + subtle menu)
-that floats pinned over your windows when summoned via Alt+Space and parks
-quietly in the system tray when idle.
+A frosted liquid-glass hovering pill with 60fps animated status visuals
+(reactive equalizer while listening, orbital aurora ring while thinking,
+sonar pulse while acting), inline state chip, vector Mic & Stop buttons,
+and automatic parking in the system tray when idle.
 """
 from __future__ import annotations
 
+import math
 import os
 import signal
 import sys
+import time
 from typing import Any
 
 from ..capture.displays import list_displays
 from ..config import load_config
 from ..providers.discovery import CURATED_LIVE_MODELS, CURATED_PLANNER_MODELS
+from .engine import FreefallEngine
+from .ipc import IPCServer
+from .overlay import CompanionOverlay
 from .qt import (
     QAction,
     QApplication,
     QCheckBox,
     QColor,
     QComboBox,
+    QConicalGradient,
     QDialog,
-    QFont,
     QFormLayout,
     QFrame,
     QHBoxLayout,
     QIcon,
     QLabel,
+    QLinearGradient,
     QLineEdit,
     QMenu,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
     QPlainTextEdit,
@@ -43,9 +51,6 @@ from .qt import (
     QWidget,
     Signal,
 )
-from .engine import FreefallEngine
-from .ipc import IPCServer
-from .overlay import CompanionOverlay
 from .secrets import (
     MANAGED_KEY_ENVS,
     load_saved_keys_into_env,
@@ -73,7 +78,7 @@ DECIDER_PRESETS = [
 ]
 
 STATE_COLORS = {
-    "Idle": "#64748b",
+    "Idle": "#94a3b8",
     "Listening": "#22c55e",
     "Thinking": "#a855f7",
     "Working": "#38bdf8",
@@ -91,34 +96,35 @@ QLineEdit#PillInput {
     color: #f8fafc;
     font-family: Inter, "Noto Sans", sans-serif;
     font-size: 14px;
+    font-weight: 500;
     selection-background-color: rgba(56, 189, 248, 120);
 }
 QLabel#SubStatus {
-    color: #94a3b8;
+    color: rgba(203, 213, 225, 215);
     font-family: Inter, "Noto Sans", sans-serif;
     font-size: 11px;
-    padding-left: 22px;
+    padding-left: 42px;
 }
 QFrame#ConfirmPill {
-    background-color: rgba(120, 53, 15, 225);
-    border: 1px solid rgba(245, 158, 11, 200);
-    border-radius: 12px;
+    background-color: rgba(120, 53, 15, 200);
+    border: 1px solid rgba(251, 191, 36, 180);
+    border-radius: 14px;
 }
 QFrame#ConfirmPill QLabel {
     color: #fef3c7;
     font-size: 12px;
 }
 QFrame#ConfirmPill QPushButton {
-    background-color: rgba(255, 255, 255, 24);
-    border: 1px solid rgba(255, 255, 255, 45);
-    border-radius: 8px;
+    background-color: rgba(255, 255, 255, 26);
+    border: 1px solid rgba(255, 255, 255, 50);
+    border-radius: 9px;
     padding: 4px 10px;
     color: #ffffff;
     font-size: 11px;
     font-weight: 600;
 }
 QFrame#ConfirmPill QPushButton:hover {
-    background-color: rgba(255, 255, 255, 42);
+    background-color: rgba(255, 255, 255, 45);
 }
 """
 
@@ -185,8 +191,175 @@ def _make_tray_icon(color_hex: str = "#38bdf8") -> QIcon:
     return QIcon(pm)
 
 
+class StatusGlyph(QWidget):
+    """Animated 32x32 living status indicator (equalizer, aurora spinner, sonar, check)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(32, 32)
+        self._state = "Idle"
+        self._phase = 0.0
+        self._mic = 0.0
+        self._smooth_mic = 0.0
+
+    def set_state(self, state: str) -> None:
+        self._state = state
+        self.update()
+
+    def set_mic(self, level: float) -> None:
+        self._mic = max(0.0, min(1.0, level))
+
+    def step(self, dt: float = 0.016) -> None:
+        self._phase = (self._phase + dt) % 1000.0
+        self._smooth_mic += (self._mic - self._smooth_mic) * 0.35
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        t = self._phase
+
+        if self._state == "Listening":
+            # Soft emerald halo + 5 reactive equalizer bars
+            glow = QColor(34, 197, 94, int(35 + 45 * self._smooth_mic))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(glow)
+            p.drawEllipse(QRectF(2, 2, 28, 28))
+
+            bar_w = 2.6
+            gap = 2.0
+            total_w = 5 * bar_w + 4 * gap
+            x0 = cx - total_w / 2.0
+            weights = (0.55, 0.85, 1.0, 0.85, 0.55)
+            for i, w_mul in enumerate(weights):
+                wave = 0.32 + 0.22 * math.sin(t * 7.5 + i * 1.15)
+                amp = min(1.0, wave + self._smooth_mic * 2.2 * w_mul)
+                bh = max(4.0, 16.0 * amp)
+                grad = QLinearGradient(0, cy - bh / 2.0, 0, cy + bh / 2.0)
+                grad.setColorAt(0.0, QColor("#34d399"))
+                grad.setColorAt(1.0, QColor("#22d3ee"))
+                p.setBrush(grad)
+                p.drawRoundedRect(QRectF(x0 + i * (bar_w + gap), cy - bh / 2.0, bar_w, bh), 1.3, 1.3)
+
+        elif self._state == "Thinking":
+            # Dual counter-rotating glowing aurora arcs + pulsing star core
+            glow = QColor(168, 85, 247, 42)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(glow)
+            p.drawEllipse(QRectF(2, 2, 28, 28))
+
+            angle1 = int((-t * 280.0) % 360 * 16)
+            angle2 = int((t * 190.0) % 360 * 16)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+
+            pen1 = QPen(QColor("#c084fc"), 2.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            p.setPen(pen1)
+            p.drawArc(QRectF(4.5, 4.5, 23.0, 23.0), angle1, 130 * 16)
+
+            pen2 = QPen(QColor("#38bdf8"), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            p.setPen(pen2)
+            p.drawArc(QRectF(8.5, 8.5, 15.0, 15.0), angle2, 115 * 16)
+
+            pulse = 2.6 + 1.1 * math.sin(t * 6.0)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#f5d0fe"))
+            p.drawEllipse(QRectF(cx - pulse, cy - pulse, pulse * 2, pulse * 2))
+
+        elif self._state == "Working":
+            # Radiating cyan sonar rings + crisp glowing core
+            for k in range(2):
+                frac = (t * 1.15 + k * 0.5) % 1.0
+                r = 3.5 + frac * 11.0
+                alpha = int((1.0 - frac) * 185)
+                pen = QPen(QColor(56, 189, 248, alpha), 1.8)
+                p.setPen(pen)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(QRectF(cx - r, cy - r, r * 2, r * 2))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#7dd3fc"))
+            p.drawEllipse(QRectF(cx - 3.6, cy - 3.6, 7.2, 7.2))
+
+        elif self._state == "Done":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(16, 185, 129, 48))
+            p.drawEllipse(QRectF(3, 3, 26, 26))
+            pen = QPen(QColor("#34d399"), 2.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.drawLine(int(cx - 5), int(cy + 0.5), int(cx - 1.5), int(cy + 4))
+            p.drawLine(int(cx - 1.5), int(cy + 4), int(cx + 5.5), int(cy - 4))
+
+        elif self._state == "Error":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(239, 68, 68, 52))
+            p.drawEllipse(QRectF(3, 3, 26, 26))
+            pen = QPen(QColor("#f87171"), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            p.drawLine(int(cx - 4.5), int(cy - 4.5), int(cx + 4.5), int(cy + 4.5))
+            p.drawLine(int(cx + 4.5), int(cy - 4.5), int(cx - 4.5), int(cy + 4.5))
+
+        else:
+            # Idle / Paused: breathing frosted glass orb
+            color = QColor(STATE_COLORS.get(self._state, "#94a3b8"))
+            breath = 0.5 + 0.5 * math.sin(t * 2.2)
+            halo = QColor(color)
+            halo.setAlpha(int(26 + 24 * breath))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(halo)
+            r = 8.5 + 1.5 * breath
+            p.drawEllipse(QRectF(cx - r, cy - r, r * 2, r * 2))
+
+            p.setBrush(color)
+            p.drawEllipse(QRectF(cx - 4.4, cy - 4.4, 8.8, 8.8))
+            p.setBrush(QColor(255, 255, 255, 110))
+            p.drawEllipse(QRectF(cx - 2.4, cy - 2.8, 2.4, 2.4))
+
+        p.end()
+
+
+class StateChip(QLabel):
+    """Sleek frosted mini status pill shown inside the bar when active."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setFixedHeight(24)
+        self.hide()
+
+    def set_badge(self, state: str, dots: int = 0) -> None:
+        labels = {
+            "Listening": "Listening",
+            "Thinking": "Thinking" + "." * (dots % 4),
+            "Working": "Acting" + "." * (dots % 4),
+            "Waiting": "Confirm",
+            "Waiting for you": "Confirm",
+            "Done": "Done",
+            "Error": "Error",
+        }
+        text = labels.get(state)
+        if not text:
+            self.hide()
+            return
+        hex_col = STATE_COLORS.get(state, "#94a3b8")
+        c = QColor(hex_col)
+        self.setText(text)
+        self.setStyleSheet(
+            f"QLabel {{"
+            f"  background-color: rgba({c.red()}, {c.green()}, {c.blue()}, 38);"
+            f"  border: 1px solid rgba({c.red()}, {c.green()}, {c.blue()}, 115);"
+            f"  border-radius: 11px;"
+            f"  padding: 0px 9px;"
+            f"  color: #f8fafc;"
+            f"  font-family: Inter, 'Noto Sans', sans-serif;"
+            f"  font-size: 11px;"
+            f"  font-weight: 600;"
+            f"}}"
+        )
+        self.show()
+
+
 class CircleIconButton(QPushButton):
-    """Crisp custom-painted circular vector icon button (mic | stop | more)."""
+    """Crisp custom-painted frosted glass circular icon button (mic | stop | more)."""
 
     def __init__(self, kind: str, size: int = 36, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -218,48 +391,52 @@ class CircleIconButton(QPushButton):
         w, h = self.width(), self.height()
         cx, cy = w / 2.0, h / 2.0
 
-        # Circular pill background
+        border_col = QColor(255, 255, 255, 36)
         if self.kind == "mic":
             if self._active:
-                bg = QColor("#16a34a" if not self._hovered else "#22c55e")
+                bg = QColor(22, 163, 74, 235 if not self._hovered else 255)
+                border_col = QColor(74, 222, 128, 180)
                 fg = QColor("#ffffff")
             else:
-                bg = QColor(255, 255, 255, 26 if self._hovered else 15)
-                fg = QColor("#e2e8f0")
+                bg = QColor(255, 255, 255, 32 if self._hovered else 18)
+                fg = QColor("#f1f5f9")
         elif self.kind == "stop":
             if self._active:
-                bg = QColor("#dc2626" if not self._hovered else "#ef4444")
+                bg = QColor(220, 38, 38, 235 if not self._hovered else 255)
+                border_col = QColor(248, 113, 113, 190)
                 fg = QColor("#ffffff")
             else:
-                bg = QColor(239, 68, 68, 44 if self._hovered else 24)
+                bg = QColor(239, 68, 68, 48 if self._hovered else 24)
+                border_col = QColor(248, 113, 113, 75 if self._hovered else 42)
                 fg = QColor("#fca5a5" if self._hovered else "#f87171")
-        else:  # "more"
-            bg = QColor(255, 255, 255, 24 if self._hovered else 0)
-            fg = QColor("#cbd5e1" if self._hovered else "#64748b")
+        else:
+            bg = QColor(255, 255, 255, 26 if self._hovered else 0)
+            border_col = QColor(255, 255, 255, 30 if self._hovered else 0)
+            fg = QColor("#e2e8f0" if self._hovered else "#94a3b8")
 
-        p.setPen(Qt.PenStyle.NoPen)
+        p.setPen(QPen(border_col, 1.0) if border_col.alpha() > 0 else Qt.PenStyle.NoPen)
         p.setBrush(bg)
         p.drawEllipse(QRectF(1.5, 1.5, w - 3.0, h - 3.0))
 
-        # Vector glyph
         if self.kind == "mic":
-            # Capsule
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(fg)
-            p.drawRoundedRect(QRectF(cx - 3.2, cy - 8.2, 6.4, 10.6), 3.2, 3.2)
-            # U-arc + stem
+            p.drawRoundedRect(QRectF(cx - 3.1, cy - 8.0, 6.2, 10.4), 3.1, 3.1)
             pen = QPen(fg, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
             p.setPen(pen)
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawArc(QRectF(cx - 6.0, cy - 5.2, 12.0, 10.4), 180 * 16, 180 * 16)
-            p.drawLine(int(cx), int(cy + 5.2), int(cx), int(cy + 8.4))
-            p.drawLine(int(cx - 3.2), int(cy + 8.4), int(cx + 3.2), int(cy + 8.4))
+            p.drawArc(QRectF(cx - 5.8, cy - 5.0, 11.6, 10.0), 180 * 16, 180 * 16)
+            p.drawLine(int(cx), int(cy + 5.0), int(cx), int(cy + 8.2))
+            p.drawLine(int(cx - 3.0), int(cy + 8.2), int(cx + 3.0), int(cy + 8.2))
         elif self.kind == "stop":
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(fg)
-            p.drawRoundedRect(QRectF(cx - 5.2, cy - 5.2, 10.4, 10.4), 2.4, 2.4)
+            p.drawRoundedRect(QRectF(cx - 5.0, cy - 5.0, 10.0, 10.0), 2.6, 2.6)
         else:
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(fg)
-            for dx in (-4.5, 0.0, 4.5):
-                p.drawEllipse(QRectF(cx + dx - 1.35, cy - 1.35, 2.7, 2.7))
+            for dx in (-4.4, 0.0, 4.4):
+                p.drawEllipse(QRectF(cx + dx - 1.3, cy - 1.3, 2.6, 2.6))
 
         p.end()
 
@@ -285,7 +462,6 @@ class SettingsDialog(QDialog):
         tabs = QTabWidget()
         layout.addWidget(tabs)
 
-        # ---- Tab 1: Models & Voice ----
         t_models = QWidget()
         form = QFormLayout(t_models)
         form.setSpacing(10)
@@ -349,11 +525,7 @@ class SettingsDialog(QDialog):
         self.local_chk.setChecked(bool(self.prefs.get("local_commands", True)))
         form.addRow(self.local_chk)
 
-        self.hide_drive_chk = QCheckBox("Hide bar while clicking/typing in Drive mode")
-        self.hide_drive_chk.setChecked(bool(self.prefs.get("hide_while_driving", True)))
-        form.addRow(self.hide_drive_chk)
-
-        self.auto_tray_chk = QCheckBox("Auto-hide bar to system tray when idle (12s)")
+        self.auto_tray_chk = QCheckBox("Auto-hide pill to system tray when idle (12s)")
         self.auto_tray_chk.setChecked(bool(self.prefs.get("auto_hide_tray", True)))
         form.addRow(self.auto_tray_chk)
 
@@ -367,7 +539,6 @@ class SettingsDialog(QDialog):
 
         tabs.addTab(t_models, "Models & Voice")
 
-        # ---- Tab 2: API Keys ----
         t_keys = QWidget()
         kform = QFormLayout(t_keys)
         self._key_edits: dict[str, QLineEdit] = {}
@@ -384,7 +555,6 @@ class SettingsDialog(QDialog):
             kform.addRow("", hint)
         tabs.addTab(t_keys, "API Keys")
 
-        # ---- Tab 3: Activity Log & System Check ----
         t_log = QWidget()
         llay = QVBoxLayout(t_log)
         log_view = QPlainTextEdit()
@@ -393,7 +563,6 @@ class SettingsDialog(QDialog):
         llay.addWidget(log_view)
         tabs.addTab(t_log, "Log & Doctor")
 
-        # ---- Buttons ----
         btns = QHBoxLayout()
         btns.addStretch()
         cancel_btn = QPushButton("Cancel")
@@ -440,7 +609,6 @@ class SettingsDialog(QDialog):
         self.prefs["mode"] = str(self.mode_cb.currentData() or "drive")
         d_val = self.display_cb.currentData()
         self.prefs["display"] = int(d_val) if d_val is not None else -1
-        self.prefs["hide_while_driving"] = self.hide_drive_chk.isChecked()
         self.prefs["show_overlay"] = self.overlay_chk.isChecked()
         self.prefs["auto_hide_tray"] = self.auto_tray_chk.isChecked()
         self.prefs["continuous_voice"] = self.continuous_chk.isChecked()
@@ -455,7 +623,7 @@ class SettingsDialog(QDialog):
 
 
 class FreefallWindow(QWidget):
-    """Sleek minimal hovering pill: status dot + text box + mic + stop + subtle menu."""
+    """Frosted liquid-glass hovering pill with 60fps animated status indicators."""
 
     _ipc_signal = Signal(str, dict)
 
@@ -480,9 +648,10 @@ class FreefallWindow(QWidget):
         self._planner_models = list(PROVIDER_PRESETS)
         self._live_models = list(LIVE_PRESETS)
         self._active_settings_dlg: SettingsDialog | None = None
-        self._was_visible_before_drive = True
         self._current_state = "Idle"
         self._mic_level = 0.0
+        self._anim_phase = 0.0
+        self._anim_last_t = time.monotonic()
         self._log_history: list[str] = []
 
         self.overlay = CompanionOverlay()
@@ -493,6 +662,12 @@ class FreefallWindow(QWidget):
         self._setup_tray()
         self._update_pill_size()
         self._position_top_center()
+
+        # 60 FPS smooth animation loop for glass aurora border + status glyph
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(16)
+        self._anim_timer.timeout.connect(self._tick_anim)
+        self._anim_timer.start()
 
         # Fetch live models from configured APIs in background
         QTimer.singleShot(400, self.engine.fetch_models)
@@ -511,7 +686,6 @@ class FreefallWindow(QWidget):
         self._sub_clear_timer.setInterval(4500)
         self._sub_clear_timer.timeout.connect(self._clear_substatus)
 
-        # Auto-hide to system tray after 12s idle
         self._idle_timer = QTimer(self)
         self._idle_timer.setSingleShot(True)
         self._idle_timer.setInterval(12_000)
@@ -519,15 +693,14 @@ class FreefallWindow(QWidget):
 
     def _build_ui(self) -> None:
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 10, 12, 10)
+        lay.setContentsMargins(14, 12, 12, 12)
         lay.setSpacing(6)
 
-        # ---- Single sleek primary row: dot + input + mic + stop + menu ----
         row = QHBoxLayout()
         row.setSpacing(8)
 
-        # Spacer for painted status dot + halo on left
-        row.addSpacing(22)
+        self.glyph = StatusGlyph()
+        row.addWidget(self.glyph)
 
         self.input_edit = QLineEdit()
         self.input_edit.setObjectName("PillInput")
@@ -535,6 +708,9 @@ class FreefallWindow(QWidget):
         self.input_edit.returnPressed.connect(self._submit_text)
         self.input_edit.textEdited.connect(lambda _: self._bump_idle_timer())
         row.addWidget(self.input_edit, stretch=1)
+
+        self.state_chip = StateChip()
+        row.addWidget(self.state_chip)
 
         self.mic_btn = CircleIconButton("mic", size=36)
         self.mic_btn.setToolTip("Talk (Alt + Space)")
@@ -553,13 +729,11 @@ class FreefallWindow(QWidget):
 
         lay.addLayout(row)
 
-        # ---- Subtle 1-line subtitle (hidden when idle so pill stays 58px!) ----
         self.sub_lbl = QLabel("")
         self.sub_lbl.setObjectName("SubStatus")
         self.sub_lbl.hide()
         lay.addWidget(self.sub_lbl)
 
-        # ---- Confirmation pill (only appears for risky actions) ----
         self.confirm_frame = QFrame()
         self.confirm_frame.setObjectName("ConfirmPill")
         c_lay = QHBoxLayout(self.confirm_frame)
@@ -577,54 +751,120 @@ class FreefallWindow(QWidget):
         self.confirm_frame.hide()
         lay.addWidget(self.confirm_frame)
 
+    def _tick_anim(self) -> None:
+        if not self.isVisible():
+            return
+        now = time.monotonic()
+        dt = min(0.05, max(0.004, now - self._anim_last_t))
+        self._anim_last_t = now
+        self._anim_phase = (self._anim_phase + dt) % 1000.0
+        self.glyph.step(dt)
+        if self._current_state in ("Thinking", "Working"):
+            self.state_chip.set_badge(self._current_state, dots=int(self._anim_phase * 2.5))
+        if self._current_state in ("Listening", "Thinking", "Working"):
+            self.update()
+
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        w, h = self.width(), self.height()
+        w, h = float(self.width()), float(self.height())
         radius = min(28.0, h / 2.0)
-        rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+        rect = QRectF(1.2, 1.2, w - 2.4, h - 2.4)
 
-        accent = QColor(STATE_COLORS.get(self._current_state, "#64748b"))
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, radius, radius)
 
-        # Frosted dark pill surface
-        p.setBrush(QColor(15, 20, 30, 240))
-        border = QColor(accent) if self._current_state in ("Listening", "Thinking", "Working", "Error") else QColor(255, 255, 255)
-        border.setAlpha(140 if self._current_state in ("Listening", "Thinking", "Working", "Error") else 34)
-        p.setPen(QPen(border, 1.2))
+        # 1. Translucent liquid frosted glass fill (lets Hyprland backdrop blur shine through!)
+        bg_grad = QLinearGradient(0, 0, 0, h)
+        bg_grad.setColorAt(0.0, QColor(28, 36, 54, 182))
+        bg_grad.setColorAt(0.45, QColor(16, 22, 34, 198))
+        bg_grad.setColorAt(1.0, QColor(10, 14, 24, 212))
+        p.fillPath(clip, bg_grad)
+
+        # 2. Subtle top specular glass reflection sheen
+        p.save()
+        p.setClipPath(clip)
+        sheen = QLinearGradient(0, 0, 0, h * 0.48)
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 26))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.fillRect(QRectF(0, 0, w, h * 0.48), sheen)
+
+        # Subtle colored aurora tint inside the left edge when active
+        if self._current_state in ("Listening", "Thinking", "Working", "Done", "Error"):
+            tint_c = QColor(STATE_COLORS.get(self._current_state, "#38bdf8"))
+            left_glow = QLinearGradient(0, 0, 180, 0)
+            left_glow.setColorAt(0.0, QColor(tint_c.red(), tint_c.green(), tint_c.blue(), 42))
+            left_glow.setColorAt(1.0, QColor(tint_c.red(), tint_c.green(), tint_c.blue(), 0))
+            p.fillRect(QRectF(0, 0, 180, h), left_glow)
+        p.restore()
+
+        # 3. Animated liquid-glass border (orbital aurora when thinking/acting, specular rim when idle)
+        if self._current_state == "Thinking":
+            conic = QConicalGradient(w / 2.0, h / 2.0, (-self._anim_phase * 140.0) % 360.0)
+            conic.setColorAt(0.0, QColor(192, 132, 252, 235))
+            conic.setColorAt(0.25, QColor(56, 189, 248, 225))
+            conic.setColorAt(0.55, QColor(255, 255, 255, 42))
+            conic.setColorAt(1.0, QColor(192, 132, 252, 235))
+            p.setPen(QPen(conic, 1.8))
+        elif self._current_state == "Working":
+            conic = QConicalGradient(w / 2.0, h / 2.0, (-self._anim_phase * 180.0) % 360.0)
+            conic.setColorAt(0.0, QColor(56, 189, 248, 235))
+            conic.setColorAt(0.3, QColor(129, 140, 248, 200))
+            conic.setColorAt(0.65, QColor(255, 255, 255, 38))
+            conic.setColorAt(1.0, QColor(56, 189, 248, 235))
+            p.setPen(QPen(conic, 1.8))
+        elif self._current_state == "Listening":
+            pulse = 0.65 + 0.35 * math.sin(self._anim_phase * 3.8)
+            rim = QLinearGradient(0, 0, w, 0)
+            rim.setColorAt(0.0, QColor(34, 197, 94, int(190 * pulse)))
+            rim.setColorAt(0.5, QColor(45, 212, 191, int(135 * pulse)))
+            rim.setColorAt(1.0, QColor(34, 197, 94, int(170 * pulse)))
+            p.setPen(QPen(rim, 1.5))
+        elif self._current_state == "Error":
+            p.setPen(QPen(QColor(248, 113, 113, 190), 1.5))
+        else:
+            rim = QLinearGradient(0, 0, 0, h)
+            rim.setColorAt(0.0, QColor(255, 255, 255, 78))
+            rim.setColorAt(0.5, QColor(255, 255, 255, 28))
+            rim.setColorAt(1.0, QColor(255, 255, 255, 18))
+            p.setPen(QPen(rim, 1.2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRoundedRect(rect, radius, radius)
 
-        # Subtle glowing status dot on the left (aligned to top row center y=29)
-        dot_x, dot_y = 20.0, 29.0
-        if self._current_state in ("Listening", "Thinking", "Working"):
-            halo = QColor(accent)
-            halo.setAlpha(75)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(halo)
-            r_halo = 8.0 + min(4.0, self._mic_level * 12.0)
-            p.drawEllipse(QRectF(dot_x - r_halo, dot_y - r_halo, r_halo * 2, r_halo * 2))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(accent)
-        p.drawEllipse(QRectF(dot_x - 4.2, dot_y - 4.2, 8.4, 8.4))
-
-        # Subtle live mic energy underline along bottom edge while listening
-        if self._mic_level > 0.01 and (self.engine._voice_on or self.engine._live_on):
-            bar_w = max(24.0, min(w - 60.0, (w - 60.0) * min(1.0, self._mic_level * 3.0)))
+        # 4. Subtle bottom light ribbon while listening or thinking
+        if self._current_state == "Listening" and self._mic_level > 0.01:
+            bar_w = max(30.0, min(w - 72.0, (w - 72.0) * min(1.0, self._mic_level * 3.2)))
             bar_x = (w - bar_w) / 2.0
-            glow_bar = QColor("#22c55e")
-            glow_bar.setAlpha(200)
-            p.setBrush(glow_bar)
+            rib = QLinearGradient(bar_x, 0, bar_x + bar_w, 0)
+            rib.setColorAt(0.0, QColor(34, 197, 94, 0))
+            rib.setColorAt(0.5, QColor(52, 211, 153, 215))
+            rib.setColorAt(1.0, QColor(34, 211, 238, 0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(rib)
             p.drawRoundedRect(QRectF(bar_x, h - 4.0, bar_w, 2.2), 1.1, 1.1)
+        elif self._current_state in ("Thinking", "Working"):
+            sweep_w = 130.0
+            span = w - 72.0 - sweep_w
+            pos = 36.0 + (0.5 + 0.5 * math.sin(self._anim_phase * 2.6)) * max(1.0, span)
+            c1 = QColor(192, 132, 252, 220) if self._current_state == "Thinking" else QColor(56, 189, 248, 220)
+            rib = QLinearGradient(pos, 0, pos + sweep_w, 0)
+            rib.setColorAt(0.0, QColor(c1.red(), c1.green(), c1.blue(), 0))
+            rib.setColorAt(0.5, c1)
+            rib.setColorAt(1.0, QColor(c1.red(), c1.green(), c1.blue(), 0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(rib)
+            p.drawRoundedRect(QRectF(pos, h - 4.0, sweep_w, 2.2), 1.1, 1.1)
 
         p.end()
 
     def _update_pill_size(self) -> None:
-        h = 58
+        h = 62
         if self.sub_lbl.isVisible():
             h += 22
         if self.confirm_frame.isVisible():
             h += 48
-        self.setFixedSize(520, h)
+        self.setFixedSize(560, h)
         self.update()
 
     def _connect_signals(self) -> None:
@@ -637,7 +877,6 @@ class FreefallWindow(QWidget):
         self.engine.confirm_cleared.connect(self._hide_confirm)
         self.engine.voice_toggled.connect(self._on_voice_toggled)
         self.engine.live_toggled.connect(self._on_live_toggled)
-        self.engine.task_driving.connect(self._on_task_driving)
         self.engine.models_discovered.connect(self._on_models_discovered)
         self.engine.say_received.connect(lambda s: self._set_substatus(s, persist=False))
         self.engine.error_occurred.connect(lambda e: self._set_substatus(e[:90], persist=False))
@@ -647,7 +886,7 @@ class FreefallWindow(QWidget):
         menu = QMenu()
         a_talk = QAction("Talk (Alt + Space)", self)
         a_talk.triggered.connect(lambda: self._summon_and_talk("voice"))
-        a_show = QAction("Show / Hide Bar", self)
+        a_show = QAction("Show / Hide Pill", self)
         a_show.triggered.connect(self._toggle_visible)
         a_live = QAction("Toggle Live Realtime Mode", self)
         a_live.triggered.connect(lambda: self._summon_and_talk("live"))
@@ -732,8 +971,7 @@ class FreefallWindow(QWidget):
 
     def _on_mic_level(self, lvl: float) -> None:
         self._mic_level = lvl
-        if self.isVisible():
-            self.update()
+        self.glyph.set_mic(lvl)
 
     def _on_transcript(self, text: str) -> None:
         self.input_edit.setText(text)
@@ -743,8 +981,7 @@ class FreefallWindow(QWidget):
         self._log_history.append(line)
         if len(self._log_history) > 200:
             del self._log_history[:-200]
-        # Only show concise, user-relevant status lines in the minimal pill
-        if line.startswith(("Instant:", "Result (", "Live act:", "Error:", "Live error:", "Freefall:")):
+        if line.startswith(("Instant:", "Result (", "Live act:", "Error:", "Live error:", "Freefall:", "cmd ")):
             clean = line.replace("Instant: ", "").replace("Live act: ", "")
             self._set_substatus(clean[:90], persist=False)
 
@@ -770,6 +1007,8 @@ class FreefallWindow(QWidget):
 
     def _on_state(self, state: str) -> None:
         self._current_state = state
+        self.glyph.set_state(state)
+        self.state_chip.set_badge(state, dots=int(self._anim_phase * 2.5))
         color = STATE_COLORS.get(state, "#64748b")
         self.tray.setIcon(_make_tray_icon(color))
         active_job = state in ("Listening", "Thinking", "Working", "Waiting", "Waiting for you")
@@ -793,15 +1032,17 @@ class FreefallWindow(QWidget):
         self.stop_btn.set_active(active or self.engine._live_on)
         if not active:
             self._mic_level = 0.0
+            self.glyph.set_mic(0.0)
             self.update()
 
     def _on_live_toggled(self, active: bool) -> None:
         self.mic_btn.set_active(active or self.engine._voice_on)
         self.stop_btn.set_active(active or self.engine._voice_on)
         if active:
-            self._set_substatus("Live mode active", persist=True)
+            self._set_substatus("Live realtime mode active", persist=True)
         else:
             self._mic_level = 0.0
+            self.glyph.set_mic(0.0)
             self.update()
 
     def _bump_idle_timer(self) -> None:
@@ -836,15 +1077,6 @@ class FreefallWindow(QWidget):
         self._live_models = list(live)
         if self._active_settings_dlg is not None:
             self._active_settings_dlg.update_discovered_models(self._planner_models, self._live_models)
-
-    def _on_task_driving(self, driving: bool) -> None:
-        if driving:
-            self._was_visible_before_drive = self.isVisible()
-            if self._was_visible_before_drive:
-                self.hide()
-        else:
-            if self._was_visible_before_drive:
-                self.show()
 
     def _show_confirm(self, cid: str, summary: str, countdown: int) -> None:
         self._pending_confirm_id = cid
@@ -909,13 +1141,13 @@ class FreefallWindow(QWidget):
             self._bump_idle_timer()
 
     def _summon_and_talk(self, prefer: str = "voice") -> None:
-        """One-shortcut toggle: bring pill up & start listening, or stop & tuck to tray."""
         if self.engine._live_on or self.engine._voice_on:
             self.engine.stop_all()
             self._idle_timer.stop()
             self.hide()
             return
         self._idle_timer.stop()
+        self.input_edit.clear()
         self.show()
         self.raise_()
         self.activateWindow()
@@ -972,7 +1204,6 @@ class FreefallWindow(QWidget):
         self._bump_idle_timer()
         super().keyPressEvent(event)
 
-    # ------------------------------------------------------- drag frameless pill
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
@@ -990,6 +1221,7 @@ class FreefallWindow(QWidget):
         self._drag_pos = None
 
     def _quit_app(self) -> None:
+        self._anim_timer.stop()
         self.ipc.stop()
         self.overlay.close()
         self.engine.shutdown()
