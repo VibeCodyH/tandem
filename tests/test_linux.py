@@ -155,3 +155,22 @@ def test_pcm_rms_and_ipc_roundtrip(tmp_path, monkeypatch):
         assert received == [{"action": "voice"}]
     finally:
         srv.stop()
+
+
+def test_codex_provider_registry_and_discovery_ranking():
+    from freefall.providers import get_provider
+    from freefall.providers.codex import CodexProvider
+    from freefall.providers.discovery import CURATED_PLANNER_MODELS, _rank_openai
+    from freefall.providers.openai_responses import image_part
+    from freefall.types import Frame
+
+    p = get_provider("codex:gpt-6.3-astra", Config())
+    assert isinstance(p, CodexProvider)
+    assert p.name == "codex:gpt-6.3-astra"
+
+    ranked = sorted(["gpt-4o-mini", "gpt-5.4", "gpt-6.3-astra", "gpt-4.1"], key=_rank_openai)
+    assert ranked[0] == "gpt-6.3-astra"
+    assert ranked[1] == "gpt-5.4"
+    assert "openai:gpt-6.3-astra" in CURATED_PLANNER_MODELS
+    assert image_part(Frame(b"jpg", 10, 10, 0.0))["detail"] == "high"
+

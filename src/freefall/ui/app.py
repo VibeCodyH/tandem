@@ -41,6 +41,7 @@ from .qt import (
 
 from ..capture.displays import list_displays
 from ..config import load_config
+from ..providers.discovery import CURATED_LIVE_MODELS, CURATED_PLANNER_MODELS
 from .engine import FreefallEngine
 from .ipc import IPCServer
 from .overlay import CompanionOverlay
@@ -52,28 +53,13 @@ from .secrets import (
     save_ui_prefs,
 )
 
-PROVIDER_PRESETS = [
-    "gemini:gemini-2.5-flash",
-    "gemini:gemini-3.1-flash-lite",
-    "openrouter:google/gemini-2.5-flash",
-    "openrouter:anthropic/claude-sonnet-4",
-    "openai:gpt-4o-mini",
-    "anthropic:claude-sonnet-4-20250514",
-    "mistral:pixtral-12b-2409",
-    "ollama:qwen2.5vl:7b",
-    "fake:demo",
-]
-
-LIVE_PRESETS = [
-    "gemini-live:gemini-4-live",
-    "gemini-live:gemini-2.5-flash-native-audio-preview-09-2025",
-    "openai-realtime:gpt-realtime",
-]
+PROVIDER_PRESETS = list(CURATED_PLANNER_MODELS)
+LIVE_PRESETS = list(CURATED_LIVE_MODELS)
 
 STT_PRESETS = [
     "auto",
-    "gemini:gemini-2.5-flash",
     "openai:gpt-4o-mini-transcribe",
+    "gemini:gemini-2.5-flash",
     "mistral:voxtral-mini-latest",
     "groq:whisper-large-v3-turbo",
 ]
@@ -81,8 +67,8 @@ STT_PRESETS = [
 DECIDER_PRESETS = [
     "local",
     "openai:gpt-6-luna",
-    "structured:gemini:gemini-2.5-flash",
-    "structured:openai:gpt-4o-mini",
+    "structured:openai:gpt-6-luna",
+    "structured:gemini:gemini-4-neon-fast",
 ]
 
 STATE_COLORS = {
@@ -205,10 +191,18 @@ def _make_tray_icon(color_hex: str = "#38bdf8") -> QIcon:
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, prefs: dict[str, Any], parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        prefs: dict[str, Any],
+        parent: QWidget | None = None,
+        *,
+        planner_models: list[str] | None = None,
+        live_models: list[str] | None = None,
+        on_fetch=None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Freefall Settings")
-        self.resize(540, 440)
+        self.resize(580, 480)
         self.prefs = dict(prefs)
 
         layout = QVBoxLayout(self)
@@ -219,15 +213,22 @@ class SettingsDialog(QDialog):
         t_models = QWidget()
         form = QFormLayout(t_models)
 
+        p_row = QHBoxLayout()
         self.provider_cb = QComboBox()
         self.provider_cb.setEditable(True)
-        self.provider_cb.addItems(PROVIDER_PRESETS)
+        self.provider_cb.addItems(planner_models or PROVIDER_PRESETS)
         self.provider_cb.setCurrentText(self.prefs.get("provider", "fake:demo"))
-        form.addRow("Planner model:", self.provider_cb)
+        p_row.addWidget(self.provider_cb, stretch=1)
+        if on_fetch is not None:
+            fetch_btn = QPushButton("↻ Fetch API Models")
+            fetch_btn.setToolTip("Query your configured OpenAI / Gemini / OpenRouter / Anthropic / Ollama accounts")
+            fetch_btn.clicked.connect(on_fetch)
+            p_row.addWidget(fetch_btn)
+        form.addRow("Planner model:", p_row)
 
         self.live_cb = QComboBox()
         self.live_cb.setEditable(True)
-        self.live_cb.addItems(LIVE_PRESETS)
+        self.live_cb.addItems(live_models or LIVE_PRESETS)
         self.live_cb.setCurrentText(self.prefs.get("live_provider", LIVE_PRESETS[0]))
         form.addRow("Live realtime model:", self.live_cb)
 
@@ -242,6 +243,10 @@ class SettingsDialog(QDialog):
         self.decider_cb.addItems(DECIDER_PRESETS)
         self.decider_cb.setCurrentText(self.prefs.get("decider", "local"))
         form.addRow("Safety decider:", self.decider_cb)
+
+        self.hide_drive_chk = QCheckBox("Hide bar & refocus target app while acting in Drive mode (recommended)")
+        self.hide_drive_chk.setChecked(bool(self.prefs.get("hide_while_driving", True)))
+        form.addRow(self.hide_drive_chk)
 
         self.continuous_chk = QCheckBox("Hands-free continuous listening (keep mic on between commands)")
         self.continuous_chk.setChecked(bool(self.prefs.get("continuous_voice", True)))
@@ -311,11 +316,23 @@ class SettingsDialog(QDialog):
             lines.append(f"  {v:<12} {'FOUND ($' + src + ')' if src else 'not set'}")
         return "\n".join(lines)
 
+    def update_discovered_models(self, planner: list[str], live: list[str]) -> None:
+        cur_p = self.provider_cb.currentText()
+        self.provider_cb.clear()
+        self.provider_cb.addItems(planner)
+        self.provider_cb.setCurrentText(cur_p)
+
+        cur_l = self.live_cb.currentText()
+        self.live_cb.clear()
+        self.live_cb.addItems(live)
+        self.live_cb.setCurrentText(cur_l)
+
     def _save(self) -> None:
         self.prefs["provider"] = self.provider_cb.currentText().strip()
         self.prefs["live_provider"] = self.live_cb.currentText().strip()
         self.prefs["stt"] = self.stt_cb.currentText().strip()
         self.prefs["decider"] = self.decider_cb.currentText().strip()
+        self.prefs["hide_while_driving"] = self.hide_drive_chk.isChecked()
         self.prefs["continuous_voice"] = self.continuous_chk.isChecked()
         self.prefs["local_commands"] = self.local_chk.isChecked()
         self.prefs["speak_replies"] = self.speak_chk.isChecked()
@@ -345,10 +362,14 @@ class FreefallWindow(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setStyleSheet(DARK_QSS)
-        self.resize(760, 210)
+        self.resize(840, 220)
         self._drag_pos = None
         self._pending_confirm_id: str | None = None
         self._confirm_remaining = 0
+        self._planner_models = list(PROVIDER_PRESETS)
+        self._live_models = list(LIVE_PRESETS)
+        self._active_settings_dlg: SettingsDialog | None = None
+        self._was_visible_before_drive = True
 
         self.overlay = CompanionOverlay()
         self.engine = FreefallEngine(self.prefs)
@@ -357,6 +378,9 @@ class FreefallWindow(QWidget):
         self._connect_signals()
         self._setup_tray()
         self._position_top_center()
+
+        # Fetch real available models from user's configured APIs in background
+        QTimer.singleShot(300, self.engine.fetch_models)
 
         # IPC server for Hyprland bindings (`freefall ctl voice|toggle|live|stop`)
         self._ipc_signal.connect(self._handle_ipc_on_ui)
@@ -390,9 +414,22 @@ class FreefallWindow(QWidget):
         self.status_lbl.setStyleSheet("font-weight: 700; color: #f8fafc;")
         hdr.addWidget(self.status_lbl)
 
-        self.model_lbl = QLabel(self.prefs.get("provider", ""))
-        self.model_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        hdr.addWidget(self.model_lbl)
+        # Quick interactive model selector right in the bar
+        self.model_cb = QComboBox()
+        self.model_cb.setEditable(True)
+        self.model_cb.setMinimumWidth(220)
+        self.model_cb.setMaximumWidth(290)
+        self.model_cb.addItems(self._planner_models)
+        self.model_cb.setCurrentText(self.prefs.get("provider", ""))
+        self.model_cb.currentTextChanged.connect(self._on_quick_model_changed)
+        hdr.addWidget(self.model_cb)
+
+        refresh_btn = QPushButton("↻")
+        refresh_btn.setToolTip("Fetch available models from your configured API keys")
+        refresh_btn.setFixedWidth(30)
+        refresh_btn.clicked.connect(self.engine.fetch_models)
+        hdr.addWidget(refresh_btn)
+
         hdr.addStretch()
 
         # Mode switch: Dry-run | Drive
@@ -509,6 +546,8 @@ class FreefallWindow(QWidget):
         self.engine.confirm_cleared.connect(self._hide_confirm)
         self.engine.voice_toggled.connect(self._on_voice_toggled)
         self.engine.live_toggled.connect(self._on_live_toggled)
+        self.engine.task_driving.connect(self._on_task_driving)
+        self.engine.models_discovered.connect(self._on_models_discovered)
         self.engine.say_received.connect(lambda s: self._append_log(f"💬 {s}"))
 
     def _setup_tray(self) -> None:
@@ -560,6 +599,36 @@ class FreefallWindow(QWidget):
         self.prefs["display"] = val
         save_ui_prefs(self.prefs)
         self.engine.update_prefs(self.prefs)
+
+    def _on_quick_model_changed(self, text: str) -> None:
+        spec = text.strip()
+        if not spec or ":" not in spec:
+            return
+        if spec != self.prefs.get("provider"):
+            self.prefs["provider"] = spec
+            save_ui_prefs(self.prefs)
+            self.engine.update_prefs(self.prefs)
+
+    def _on_models_discovered(self, planner: list[str], live: list[str]) -> None:
+        self._planner_models = list(planner)
+        self._live_models = list(live)
+        cur = self.model_cb.currentText()
+        self.model_cb.blockSignals(True)
+        self.model_cb.clear()
+        self.model_cb.addItems(self._planner_models)
+        self.model_cb.setCurrentText(cur)
+        self.model_cb.blockSignals(False)
+        if self._active_settings_dlg is not None:
+            self._active_settings_dlg.update_discovered_models(self._planner_models, self._live_models)
+
+    def _on_task_driving(self, driving: bool) -> None:
+        if driving:
+            self._was_visible_before_drive = self.isVisible()
+            if self._was_visible_before_drive:
+                self.hide()
+        else:
+            if self._was_visible_before_drive:
+                self.show()
 
     def _submit_text(self) -> None:
         text = self.input_edit.text().strip()
@@ -619,12 +688,26 @@ class FreefallWindow(QWidget):
             self.engine.reply_confirm(cid, approved)
 
     def _open_settings(self) -> None:
-        dlg = SettingsDialog(self.prefs, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.prefs = dict(dlg.prefs)
-            self.engine.update_prefs(self.prefs)
-            self.model_lbl.setText(self.prefs.get("provider", ""))
-            self._append_log(f"Settings saved: provider={self.prefs['provider']} stt={self.prefs['stt']}")
+        dlg = SettingsDialog(
+            self.prefs,
+            self,
+            planner_models=self._planner_models,
+            live_models=self._live_models,
+            on_fetch=self.engine.fetch_models,
+        )
+        self._active_settings_dlg = dlg
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self.prefs = dict(dlg.prefs)
+                self.engine.update_prefs(self.prefs)
+                self.model_cb.blockSignals(True)
+                self.model_cb.setCurrentText(self.prefs.get("provider", ""))
+                self.model_cb.blockSignals(False)
+                self._append_log(f"Settings saved: provider={self.prefs['provider']} stt={self.prefs['stt']}")
+                # Refresh models in case a new API key was just added
+                self.engine.fetch_models()
+        finally:
+            self._active_settings_dlg = None
 
     def _toggle_visible(self) -> None:
         if self.isVisible():

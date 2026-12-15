@@ -278,12 +278,47 @@ def display_at(x: float, y: float, displays: list[DisplayGeometry] | None = None
     return None
 
 
+def focus_last_window() -> None:
+    """Return focus to the previous non-Freefall window on Hyprland."""
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+        r = _run_text(["hyprctl", "dispatch", "hl.dsp.focus({ last = true })"])
+        if not r or r.strip() != "ok":
+            _run_text(["hyprctl", "dispatch", "focuscurrentorlast"])
+
+
+def active_window_display(displays: list[DisplayGeometry] | None = None) -> DisplayGeometry | None:
+    """Return the display containing the currently focused non-Freefall window (Hyprland)."""
+    if not (os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl")):
+        return None
+    raw = _run_text(["hyprctl", "-j", "activewindow"])
+    if not raw:
+        return None
+    try:
+        win = json.loads(raw)
+        if not isinstance(win, dict) or not win:
+            return None
+        if str(win.get("class", "")).lower() == "freefall":
+            return None
+        mon_id = win.get("monitor")
+        if mon_id is None:
+            return None
+        for d in displays or list_displays():
+            if d.display_id == int(mon_id):
+                return d
+    except Exception:
+        return None
+    return None
+
+
 def pick_display(index: int = 0) -> DisplayGeometry:
-    """index 0 = display under the cursor; 1..N = sorted list (main first)."""
+    """index 0 = active window's display or display under cursor; 1..N = sorted list (main first)."""
     displays = list_displays()
     if not displays:
         raise RuntimeError("no active display: check your display server (Hyprland/Wayland/X11) and retry")
     if index > 0:
         return displays[min(index, len(displays)) - 1]
+    win_d = active_window_display(displays)
+    if win_d is not None:
+        return win_d
     x, y = cursor_position()
     return display_at(x, y, displays) or displays[0]

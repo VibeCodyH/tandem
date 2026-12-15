@@ -12,7 +12,7 @@ from .base import Frame, Message, ProviderError, StreamTiming
 
 def image_part(frame: Frame):
     data = base64.b64encode(frame.jpeg).decode("ascii")
-    return {"type": "input_image", "image_url": "data:image/jpeg;base64," + data}
+    return {"type": "input_image", "image_url": "data:image/jpeg;base64," + data, "detail": "high"}
 
 
 def inputs(messages, images):
@@ -60,7 +60,9 @@ class OpenAIResponses:
                 json=body,
             ) as response:
                 self.timing.mark_headers()
-                response.raise_for_status()
+                if response.status_code >= 400:
+                    err_body = (await response.aread()).decode("utf-8", "replace")
+                    raise ProviderError(f"OpenAI HTTP {response.status_code}: {err_body[:240]}")
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
                         continue

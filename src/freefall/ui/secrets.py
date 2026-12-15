@@ -142,28 +142,31 @@ def save_key(env_name: str, value: str) -> str:
 
 
 def default_ui_prefs() -> dict[str, Any]:
-    # Pick a sensible default provider based on available keys
+    from ..providers.codex import codex_available
+
+    # Pick a strong modern frontier default based on available keys/CLIs
     provider = "fake:demo"
-    if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
-        provider = "gemini:gemini-2.5-flash"
+    if os.environ.get("OPENAI_API_KEY"):
+        provider = "openai:gpt-6.3-astra"
+    elif os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
+        provider = "gemini:gemini-4-neon"
     elif os.environ.get("OPENROUTER_API_KEY"):
-        provider = "openrouter:google/gemini-2.5-flash"
-    elif os.environ.get("OPENAI_API_KEY"):
-        provider = "openai:gpt-4o-mini"
+        provider = "openrouter:google/gemini-4-neon"
     elif os.environ.get("ANTHROPIC_API_KEY"):
-        provider = "anthropic:claude-sonnet-4-20250514"
-    elif os.environ.get("MISTRAL_API_KEY"):
-        provider = "mistral:pixtral-12b-2409"
+        provider = "anthropic:claude-sonnet-5-5"
+    elif codex_available():
+        provider = "codex:gpt-6.3-astra"
     return {
         "provider": provider,
-        "live_provider": "gemini-live:gemini-4-live",
+        "live_provider": "openai-realtime:gpt-realtime-2.1" if os.environ.get("OPENAI_API_KEY") else "gemini-live:gemini-4-live",
         "decider": "local",
         "stt": "auto",
         "mode": "dry-run",  # "dry-run" | "drive"
-        "display": 0,  # 0 = cursor display
+        "display": 0,  # 0 = active window / cursor display
         "speak_replies": False,
         "continuous_voice": True,
         "local_commands": True,
+        "hide_while_driving": True,
     }
 
 

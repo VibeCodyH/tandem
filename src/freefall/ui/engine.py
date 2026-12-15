@@ -21,7 +21,7 @@ from ..audio.vad import EnergyVAD
 from ..brain import Brain, BrainConfig
 from ..capture.backends import make_backend
 from ..capture.capturer import Capturer
-from ..capture.displays import cursor_position, pick_display
+from ..capture.displays import cursor_position, focus_last_window, pick_display
 from ..capture.gate import ChangeGate
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
@@ -69,6 +69,8 @@ class FreefallEngine(QObject):
     say_received = Signal(str)
     voice_toggled = Signal(bool)
     live_toggled = Signal(bool)
+    task_driving = Signal(bool)
+    models_discovered = Signal(list, list)  # planner_models, live_models
     error_occurred = Signal(str)
 
     def __init__(self, prefs: dict[str, Any]) -> None:
@@ -151,6 +153,20 @@ class FreefallEngine(QObject):
     def stop_all(self) -> None:
         self._killswitch.trigger("stop")
         asyncio.run_coroutine_threadsafe(self._stop_all_coro(), self._loop)
+
+    def fetch_models(self) -> None:
+        asyncio.run_coroutine_threadsafe(self._fetch_models_coro(), self._loop)
+
+    async def _fetch_models_coro(self) -> None:
+        from ..providers.discovery import discover_models
+
+        try:
+            cfg = self._make_config()
+            found = await discover_models(cfg)
+            self.models_discovered.emit(found["planner"], found["live"])
+            self.log_line.emit(f"Loaded {len(found['planner'])} models from your configured providers")
+        except Exception as exc:
+            self.log_line.emit(f"Model fetch failed: {exc}")
 
     def reply_confirm(self, confirm_id: str, approved: bool) -> None:
         def _resolve() -> None:
@@ -240,6 +256,21 @@ class FreefallEngine(QObject):
         live_mode = self.prefs.get("mode", "dry-run") == "drive"
         dry_run = not live_mode
 
+        # Step the bar out of the way and restore focus to target app before acting/capturing
+        hid_bar = False
+        if live_mode and self.prefs.get("hide_while_driving", True):
+            self.task_driving.emit(True)
+            hid_bar = True
+            focus_last_window()
+            await asyncio.sleep(0.14)
+
+        try:
+            await self._execute_task_inner(text, live_mode=live_mode, dry_run=dry_run)
+        finally:
+            if hid_bar:
+                self.task_driving.emit(False)
+
+    async def _execute_task_inner(self, text: str, *, live_mode: bool, dry_run: bool) -> None:
         # 1. Try instant offline local command first (<15 ms, zero API cost!)
         if self.prefs.get("local_commands", True):
             low = text.strip().lower().rstrip(".!?")
