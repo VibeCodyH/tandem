@@ -73,14 +73,47 @@ _DOMAIN_RE = re.compile(
 )
 
 
+_KNOWN_BROWSER_DESKTOPS = (
+    "brave",
+    "firefox",
+    "chrome",
+    "chromium",
+    "vivaldi",
+    "zen",
+    "librewolf",
+    "opera",
+    "edge",
+    "epiphany",
+    "floorp",
+    "waterfox",
+)
+
+
+def _xdg_default_is_real_browser() -> bool:
+    if not shutil.which("xdg-settings"):
+        return False
+    try:
+        r = subprocess.run(
+            ["xdg-settings", "get", "default-web-browser"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        desktop = (r.stdout or "").strip().lower()
+        return any(b in desktop for b in _KNOWN_BROWSER_DESKTOPS)
+    except Exception:
+        return False
+
+
 def _url_open_cmd(url: str) -> list[str]:
     if sys.platform == "darwin":
         return ["open", url]
-    # Prefer direct browser if installed when xdg-open points to a custom wrapper,
-    # or use xdg-open so OS default handling is respected.
-    if shutil.which("xdg-open"):
+    # Only use xdg-open if the configured default browser is an actual browser
+    # (prevents non-browser handlers like bot-bubble.desktop from hijacking URLs).
+    if shutil.which("xdg-open") and _xdg_default_is_real_browser():
         return ["xdg-open", url]
-    for b in ("brave", "brave-browser", "firefox", "google-chrome", "chromium"):
+    for b in ("brave", "brave-browser", "firefox", "google-chrome", "chromium", "vivaldi", "zen-browser"):
         if shutil.which(b):
             return [b, url]
     return ["xdg-open", url]

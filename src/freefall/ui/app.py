@@ -1,8 +1,8 @@
-"""Freefall Linux Desktop App (PyQt6).
+"""Freefall Linux Desktop App (Qt6).
 
-A sleek, hands-free floating command & voice bar for Linux (Wayland/Hyprland &
-X11) with a transparent visual companion overlay, confirmation pill, system
-tray, settings dialog, and instant IPC control for global Hyprland keybindings.
+An ultra-clean, compact hovering glass pill (text box + mic + stop + subtle menu)
+that floats pinned over your windows when summoned via Alt+Space and parks
+quietly in the system tray when idle.
 """
 from __future__ import annotations
 
@@ -11,6 +11,9 @@ import signal
 import sys
 from typing import Any
 
+from ..capture.displays import list_displays
+from ..config import load_config
+from ..providers.discovery import CURATED_LIVE_MODELS, CURATED_PLANNER_MODELS
 from .qt import (
     QAction,
     QApplication,
@@ -18,6 +21,7 @@ from .qt import (
     QColor,
     QComboBox,
     QDialog,
+    QFont,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -26,10 +30,11 @@ from .qt import (
     QLineEdit,
     QMenu,
     QPainter,
+    QPen,
     QPixmap,
     QPlainTextEdit,
-    QProgressBar,
     QPushButton,
+    QRectF,
     QSystemTrayIcon,
     Qt,
     QTabWidget,
@@ -38,10 +43,6 @@ from .qt import (
     QWidget,
     Signal,
 )
-
-from ..capture.displays import list_displays
-from ..config import load_config
-from ..providers.discovery import CURATED_LIVE_MODELS, CURATED_PLANNER_MODELS
 from .engine import FreefallEngine
 from .ipc import IPCServer
 from .overlay import CompanionOverlay
@@ -83,95 +84,89 @@ STATE_COLORS = {
     "Error": "#ef4444",
 }
 
-DARK_QSS = """
-QWidget#FreefallRoot {
-    background-color: rgba(15, 20, 32, 242);
-    border: 1px solid rgba(148, 163, 184, 55);
-    border-radius: 16px;
+PILL_QSS = """
+QLineEdit#PillInput {
+    background: transparent;
+    border: none;
+    color: #f8fafc;
+    font-family: Inter, "Noto Sans", sans-serif;
+    font-size: 14px;
+    selection-background-color: rgba(56, 189, 248, 120);
+}
+QLabel#SubStatus {
+    color: #94a3b8;
+    font-family: Inter, "Noto Sans", sans-serif;
+    font-size: 11px;
+    padding-left: 22px;
+}
+QFrame#ConfirmPill {
+    background-color: rgba(120, 53, 15, 225);
+    border: 1px solid rgba(245, 158, 11, 200);
+    border-radius: 12px;
+}
+QFrame#ConfirmPill QLabel {
+    color: #fef3c7;
+    font-size: 12px;
+}
+QFrame#ConfirmPill QPushButton {
+    background-color: rgba(255, 255, 255, 24);
+    border: 1px solid rgba(255, 255, 255, 45);
+    border-radius: 8px;
+    padding: 4px 10px;
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 600;
+}
+QFrame#ConfirmPill QPushButton:hover {
+    background-color: rgba(255, 255, 255, 42);
+}
+"""
+
+DIALOG_QSS = """
+QDialog {
+    background-color: #0f141e;
     color: #f1f5f9;
     font-family: Inter, "Noto Sans", sans-serif;
     font-size: 13px;
 }
-QLineEdit {
-    background-color: rgba(30, 41, 59, 220);
-    border: 1px solid rgba(148, 163, 184, 70);
+QTabWidget::pane {
+    border: 1px solid rgba(148, 163, 184, 45);
     border-radius: 10px;
-    padding: 8px 12px;
-    color: #f8fafc;
-    font-size: 14px;
+    background-color: #141b28;
 }
-QLineEdit:focus {
-    border: 1px solid #38bdf8;
+QTabBar::tab {
+    background-color: #0f141e;
+    color: #94a3b8;
+    padding: 7px 14px;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+}
+QTabBar::tab:selected {
+    background-color: #141b28;
+    color: #f8fafc;
+    font-weight: 600;
+}
+QLineEdit, QComboBox, QPlainTextEdit {
+    background-color: #1e293b;
+    border: 1px solid rgba(148, 163, 184, 65);
+    border-radius: 8px;
+    padding: 6px 10px;
+    color: #f8fafc;
 }
 QPushButton {
-    background-color: rgba(51, 65, 85, 210);
-    border: 1px solid rgba(148, 163, 184, 55);
-    border-radius: 10px;
-    padding: 7px 12px;
-    color: #f1f5f9;
+    background-color: #263348;
+    border: 1px solid rgba(148, 163, 184, 60);
+    border-radius: 8px;
+    padding: 6px 14px;
+    color: #f8fafc;
     font-weight: 600;
 }
 QPushButton:hover {
-    background-color: rgba(71, 85, 105, 230);
+    background-color: #334155;
 }
-QPushButton#VoiceBtn[active="true"] {
-    background-color: #16a34a;
-    border-color: #4ade80;
-    color: #ffffff;
-}
-QPushButton#LiveBtn[active="true"] {
-    background-color: #7c3aed;
-    border-color: #c084fc;
-    color: #ffffff;
-}
-QPushButton#StopBtn {
-    background-color: rgba(220, 38, 38, 210);
-    border-color: rgba(248, 113, 113, 140);
-    color: #ffffff;
-}
-QPushButton#StopBtn:hover {
-    background-color: #dc2626;
-}
-QPushButton#ModeBtn[active="true"] {
-    background-color: #0284c7;
-    border-color: #38bdf8;
-    color: #ffffff;
-}
-QPushButton#DriveBtn[active="true"] {
-    background-color: #15803d;
-    border-color: #4ade80;
-    color: #ffffff;
-}
-QComboBox {
-    background-color: rgba(30, 41, 59, 220);
-    border: 1px solid rgba(148, 163, 184, 60);
-    border-radius: 8px;
-    padding: 4px 8px;
+QCheckBox {
     color: #e2e8f0;
-}
-QPlainTextEdit {
-    background-color: rgba(10, 14, 24, 210);
-    border: 1px solid rgba(148, 163, 184, 40);
-    border-radius: 10px;
-    padding: 6px;
-    color: #cbd5e1;
-    font-family: "JetBrains Mono", monospace;
-    font-size: 11px;
-}
-QProgressBar {
-    background-color: rgba(30, 41, 59, 180);
-    border: none;
-    border-radius: 3px;
-    max-height: 5px;
-}
-QProgressBar::chunk {
-    background-color: #22c55e;
-    border-radius: 3px;
-}
-QFrame#ConfirmBanner {
-    background-color: rgba(120, 53, 15, 235);
-    border: 1px solid #f59e0b;
-    border-radius: 10px;
+    spacing: 8px;
 }
 """
 
@@ -190,6 +185,85 @@ def _make_tray_icon(color_hex: str = "#38bdf8") -> QIcon:
     return QIcon(pm)
 
 
+class CircleIconButton(QPushButton):
+    """Crisp custom-painted circular vector icon button (mic | stop | more)."""
+
+    def __init__(self, kind: str, size: int = 36, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.kind = kind
+        self._active = False
+        self._hovered = False
+        self.setFixedSize(size, size)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFlat(True)
+
+    def set_active(self, active: bool) -> None:
+        if self._active != active:
+            self._active = active
+            self.update()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        cx, cy = w / 2.0, h / 2.0
+
+        # Circular pill background
+        if self.kind == "mic":
+            if self._active:
+                bg = QColor("#16a34a" if not self._hovered else "#22c55e")
+                fg = QColor("#ffffff")
+            else:
+                bg = QColor(255, 255, 255, 26 if self._hovered else 15)
+                fg = QColor("#e2e8f0")
+        elif self.kind == "stop":
+            if self._active:
+                bg = QColor("#dc2626" if not self._hovered else "#ef4444")
+                fg = QColor("#ffffff")
+            else:
+                bg = QColor(239, 68, 68, 44 if self._hovered else 24)
+                fg = QColor("#fca5a5" if self._hovered else "#f87171")
+        else:  # "more"
+            bg = QColor(255, 255, 255, 24 if self._hovered else 0)
+            fg = QColor("#cbd5e1" if self._hovered else "#64748b")
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawEllipse(QRectF(1.5, 1.5, w - 3.0, h - 3.0))
+
+        # Vector glyph
+        if self.kind == "mic":
+            # Capsule
+            p.setBrush(fg)
+            p.drawRoundedRect(QRectF(cx - 3.2, cy - 8.2, 6.4, 10.6), 3.2, 3.2)
+            # U-arc + stem
+            pen = QPen(fg, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawArc(QRectF(cx - 6.0, cy - 5.2, 12.0, 10.4), 180 * 16, 180 * 16)
+            p.drawLine(int(cx), int(cy + 5.2), int(cx), int(cy + 8.4))
+            p.drawLine(int(cx - 3.2), int(cy + 8.4), int(cx + 3.2), int(cy + 8.4))
+        elif self.kind == "stop":
+            p.setBrush(fg)
+            p.drawRoundedRect(QRectF(cx - 5.2, cy - 5.2, 10.4, 10.4), 2.4, 2.4)
+        else:
+            p.setBrush(fg)
+            for dx in (-4.5, 0.0, 4.5):
+                p.drawEllipse(QRectF(cx + dx - 1.35, cy - 1.35, 2.7, 2.7))
+
+        p.end()
+
+
 class SettingsDialog(QDialog):
     def __init__(
         self,
@@ -199,10 +273,12 @@ class SettingsDialog(QDialog):
         planner_models: list[str] | None = None,
         live_models: list[str] | None = None,
         on_fetch=None,
+        log_history: list[str] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Freefall Settings")
-        self.resize(580, 480)
+        self.setStyleSheet(DIALOG_QSS)
+        self.resize(580, 500)
         self.prefs = dict(prefs)
 
         layout = QVBoxLayout(self)
@@ -212,16 +288,16 @@ class SettingsDialog(QDialog):
         # ---- Tab 1: Models & Voice ----
         t_models = QWidget()
         form = QFormLayout(t_models)
+        form.setSpacing(10)
 
         p_row = QHBoxLayout()
         self.provider_cb = QComboBox()
         self.provider_cb.setEditable(True)
         self.provider_cb.addItems(planner_models or PROVIDER_PRESETS)
-        self.provider_cb.setCurrentText(self.prefs.get("provider", "fake:demo"))
+        self.provider_cb.setCurrentText(self.prefs.get("provider", "openai:gpt-6.3-astra"))
         p_row.addWidget(self.provider_cb, stretch=1)
         if on_fetch is not None:
-            fetch_btn = QPushButton("↻ Fetch API Models")
-            fetch_btn.setToolTip("Query your configured OpenAI / Gemini / OpenRouter / Anthropic / Ollama accounts")
+            fetch_btn = QPushButton("Fetch API Models")
             fetch_btn.clicked.connect(on_fetch)
             p_row.addWidget(fetch_btn)
         form.addRow("Planner model:", p_row)
@@ -244,29 +320,50 @@ class SettingsDialog(QDialog):
         self.decider_cb.setCurrentText(self.prefs.get("decider", "local"))
         form.addRow("Safety decider:", self.decider_cb)
 
-        self.hide_drive_chk = QCheckBox("Hide bar while acting in Drive mode (only when floating)")
+        self.mode_cb = QComboBox()
+        self.mode_cb.addItem("Drive (real mouse & keyboard)", "drive")
+        self.mode_cb.addItem("Dry-run (safe preview)", "dry-run")
+        idx_m = self.mode_cb.findData(self.prefs.get("mode", "drive"))
+        if idx_m >= 0:
+            self.mode_cb.setCurrentIndex(idx_m)
+        form.addRow("Input mode:", self.mode_cb)
+
+        self.display_cb = QComboBox()
+        displays = list_displays()
+        if len(displays) > 1:
+            names = " + ".join(d.name or f"#{d.display_id}" for d in displays)
+            self.display_cb.addItem(f"All Displays ({names})", -1)
+        self.display_cb.addItem("Auto (active monitor)", 0)
+        for i, d in enumerate(displays, 1):
+            self.display_cb.addItem(f"{d.name or f'Display {i}'} ({d.width_pt:.0f}x{d.height_pt:.0f})", i)
+        idx_d = self.display_cb.findData(int(self.prefs.get("display", -1 if len(displays) > 1 else 0)))
+        if idx_d >= 0:
+            self.display_cb.setCurrentIndex(idx_d)
+        form.addRow("Screen capture:", self.display_cb)
+
+        self.continuous_chk = QCheckBox("Hands-free continuous listening (stay listening between commands)")
+        self.continuous_chk.setChecked(bool(self.prefs.get("continuous_voice", True)))
+        form.addRow(self.continuous_chk)
+
+        self.local_chk = QCheckBox("Instant offline commands (open X/YouTube/apps, scroll, click, copy, paste)")
+        self.local_chk.setChecked(bool(self.prefs.get("local_commands", True)))
+        form.addRow(self.local_chk)
+
+        self.hide_drive_chk = QCheckBox("Hide bar while clicking/typing in Drive mode")
         self.hide_drive_chk.setChecked(bool(self.prefs.get("hide_while_driving", True)))
         form.addRow(self.hide_drive_chk)
-
-        self.overlay_chk = QCheckBox("Show visual target overlay in Dry-run (needs float window rule on Hyprland)")
-        self.overlay_chk.setChecked(bool(self.prefs.get("show_overlay", False)))
-        form.addRow(self.overlay_chk)
 
         self.auto_tray_chk = QCheckBox("Auto-hide bar to system tray when idle (12s)")
         self.auto_tray_chk.setChecked(bool(self.prefs.get("auto_hide_tray", True)))
         form.addRow(self.auto_tray_chk)
 
-        self.continuous_chk = QCheckBox("Hands-free continuous listening (keep mic on between commands)")
-        self.continuous_chk.setChecked(bool(self.prefs.get("continuous_voice", True)))
-        form.addRow(self.continuous_chk)
-
-        self.local_chk = QCheckBox("Instant offline local commands (scroll, click, copy, paste, open apps)")
-        self.local_chk.setChecked(bool(self.prefs.get("local_commands", True)))
-        form.addRow(self.local_chk)
-
-        self.speak_chk = QCheckBox("Speak short agent replies aloud (via local TTS)")
+        self.speak_chk = QCheckBox("Speak short replies aloud (local TTS)")
         self.speak_chk.setChecked(bool(self.prefs.get("speak_replies", False)))
         form.addRow(self.speak_chk)
+
+        self.overlay_chk = QCheckBox("Show visual target overlay in Dry-run")
+        self.overlay_chk.setChecked(bool(self.prefs.get("show_overlay", False)))
+        form.addRow(self.overlay_chk)
 
         tabs.addTab(t_models, "Models & Voice")
 
@@ -287,14 +384,14 @@ class SettingsDialog(QDialog):
             kform.addRow("", hint)
         tabs.addTab(t_keys, "API Keys")
 
-        # ---- Tab 3: System Doctor ----
-        t_doc = QWidget()
-        dlay = QVBoxLayout(t_doc)
-        doc_text = QPlainTextEdit()
-        doc_text.setReadOnly(True)
-        doc_text.setPlainText(self._build_doctor_summary())
-        dlay.addWidget(doc_text)
-        tabs.addTab(t_doc, "System Check")
+        # ---- Tab 3: Activity Log & System Check ----
+        t_log = QWidget()
+        llay = QVBoxLayout(t_log)
+        log_view = QPlainTextEdit()
+        log_view.setReadOnly(True)
+        log_view.setPlainText("\n".join(log_history or []) + "\n\n" + self._build_doctor_summary())
+        llay.addWidget(log_view)
+        tabs.addTab(t_log, "Log & Doctor")
 
         # ---- Buttons ----
         btns = QHBoxLayout()
@@ -310,16 +407,16 @@ class SettingsDialog(QDialog):
     def _build_doctor_summary(self) -> str:
         from ..cli import _perm_checks
 
-        lines = ["Linux Permissions & Tools:"]
+        lines = ["--- System Check ---"]
         for name, status, why in _perm_checks():
             lines.append(f"  {name:<18} {status:<14} {why}")
         lines.append("\nDisplays:")
         for d in list_displays():
             main = " [main]" if d.is_main else ""
             lines.append(f"  {d.name or d.display_id}{main}: {d.width_pt:.0f}x{d.height_pt:.0f} at ({d.x:.0f},{d.y:.0f})")
-        lines.append("\nAPI Keys detected:")
+        lines.append("\nAPI Keys:")
         cfg = load_config()
-        for v in ("gemini", "openai", "openrouter", "anthropic", "mistral", "groq"):
+        for v in ("openai", "gemini", "openrouter", "anthropic", "mistral", "groq"):
             src = cfg.api_key_source(v)
             lines.append(f"  {v:<12} {'FOUND ($' + src + ')' if src else 'not set'}")
         return "\n".join(lines)
@@ -340,6 +437,9 @@ class SettingsDialog(QDialog):
         self.prefs["live_provider"] = self.live_cb.currentText().strip()
         self.prefs["stt"] = self.stt_cb.currentText().strip()
         self.prefs["decider"] = self.decider_cb.currentText().strip()
+        self.prefs["mode"] = str(self.mode_cb.currentData() or "drive")
+        d_val = self.display_cb.currentData()
+        self.prefs["display"] = int(d_val) if d_val is not None else -1
         self.prefs["hide_while_driving"] = self.hide_drive_chk.isChecked()
         self.prefs["show_overlay"] = self.overlay_chk.isChecked()
         self.prefs["auto_hide_tray"] = self.auto_tray_chk.isChecked()
@@ -355,7 +455,7 @@ class SettingsDialog(QDialog):
 
 
 class FreefallWindow(QWidget):
-    """Floating command & hands-free voice bar."""
+    """Sleek minimal hovering pill: status dot + text box + mic + stop + subtle menu."""
 
     _ipc_signal = Signal(str, dict)
 
@@ -371,15 +471,19 @@ class FreefallWindow(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setStyleSheet(DARK_QSS)
-        self.resize(840, 220)
+        self.setStyleSheet(PILL_QSS)
+
         self._drag_pos = None
         self._pending_confirm_id: str | None = None
         self._confirm_remaining = 0
+        self._confirm_summary = ""
         self._planner_models = list(PROVIDER_PRESETS)
         self._live_models = list(LIVE_PRESETS)
         self._active_settings_dlg: SettingsDialog | None = None
         self._was_visible_before_drive = True
+        self._current_state = "Idle"
+        self._mic_level = 0.0
+        self._log_history: list[str] = []
 
         self.overlay = CompanionOverlay()
         self.engine = FreefallEngine(self.prefs)
@@ -387,12 +491,13 @@ class FreefallWindow(QWidget):
         self._build_ui()
         self._connect_signals()
         self._setup_tray()
+        self._update_pill_size()
         self._position_top_center()
 
-        # Fetch real available models from user's configured APIs in background
-        QTimer.singleShot(300, self.engine.fetch_models)
+        # Fetch live models from configured APIs in background
+        QTimer.singleShot(400, self.engine.fetch_models)
 
-        # IPC server for Hyprland bindings (`freefall ctl voice|toggle|live|stop`)
+        # IPC server for Hyprland bindings (`Alt+Space` -> `freefall summon`)
         self._ipc_signal.connect(self._handle_ipc_on_ui)
         self.ipc = IPCServer(self._ipc_callback)
         self.ipc.start()
@@ -401,168 +506,132 @@ class FreefallWindow(QWidget):
         self._confirm_timer.setInterval(1000)
         self._confirm_timer.timeout.connect(self._tick_confirm)
 
-        # Auto-hide to system tray when idle so the floating bar stays out of your way
-        self._current_state = "Idle"
+        self._sub_clear_timer = QTimer(self)
+        self._sub_clear_timer.setSingleShot(True)
+        self._sub_clear_timer.setInterval(4500)
+        self._sub_clear_timer.timeout.connect(self._clear_substatus)
+
+        # Auto-hide to system tray after 12s idle
         self._idle_timer = QTimer(self)
         self._idle_timer.setSingleShot(True)
         self._idle_timer.setInterval(12_000)
         self._idle_timer.timeout.connect(self._auto_hide_if_idle)
 
     def _build_ui(self) -> None:
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 10, 12, 10)
+        lay.setSpacing(6)
 
-        root = QWidget()
-        root.setObjectName("FreefallRoot")
-        outer.addWidget(root)
-        lay = QVBoxLayout(root)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lay.setSpacing(8)
+        # ---- Single sleek primary row: dot + input + mic + stop + menu ----
+        row = QHBoxLayout()
+        row.setSpacing(8)
 
-        # ---- Top header row ----
-        hdr = QHBoxLayout()
-        hdr.setSpacing(8)
-
-        self.orb = QLabel("●")
-        self.orb.setStyleSheet("color: #64748b; font-size: 15px;")
-        hdr.addWidget(self.orb)
-
-        self.status_lbl = QLabel("Idle")
-        self.status_lbl.setStyleSheet("font-weight: 700; color: #f8fafc;")
-        hdr.addWidget(self.status_lbl)
-
-        # Quick interactive model selector right in the bar
-        self.model_cb = QComboBox()
-        self.model_cb.setEditable(True)
-        self.model_cb.setMinimumWidth(220)
-        self.model_cb.setMaximumWidth(290)
-        self.model_cb.addItems(self._planner_models)
-        self.model_cb.setCurrentText(self.prefs.get("provider", ""))
-        self.model_cb.currentTextChanged.connect(self._on_quick_model_changed)
-        hdr.addWidget(self.model_cb)
-
-        refresh_btn = QPushButton("↻")
-        refresh_btn.setToolTip("Fetch available models from your configured API keys")
-        refresh_btn.setFixedWidth(30)
-        refresh_btn.clicked.connect(self.engine.fetch_models)
-        hdr.addWidget(refresh_btn)
-
-        hdr.addStretch()
-
-        # Mode switch: Dry-run | Drive
-        self.dry_btn = QPushButton("Dry-run")
-        self.dry_btn.setObjectName("ModeBtn")
-        self.dry_btn.clicked.connect(lambda: self._set_mode("dry-run"))
-        self.drive_btn = QPushButton("Drive")
-        self.drive_btn.setObjectName("DriveBtn")
-        self.drive_btn.clicked.connect(lambda: self._set_mode("drive"))
-        hdr.addWidget(self.dry_btn)
-        hdr.addWidget(self.drive_btn)
-
-        # Display selector
-        self.display_cb = QComboBox()
-        displays = list_displays()
-        if len(displays) > 1:
-            names = " + ".join(d.name or f"#{d.display_id}" for d in displays)
-            self.display_cb.addItem(f"All Displays ({names})", -1)
-        self.display_cb.addItem("Auto (active monitor)", 0)
-        for i, d in enumerate(displays, 1):
-            label = f"{d.name or f'Display {i}'} ({d.width_pt:.0f}x{d.height_pt:.0f})"
-            self.display_cb.addItem(label, i)
-        idx = self.display_cb.findData(int(self.prefs.get("display", -1 if len(displays) > 1 else 0)))
-        if idx >= 0:
-            self.display_cb.setCurrentIndex(idx)
-        self.display_cb.currentIndexChanged.connect(self._on_display_changed)
-        hdr.addWidget(self.display_cb)
-
-        settings_btn = QPushButton("⚙")
-        settings_btn.setToolTip("Settings & API Keys")
-        settings_btn.setFixedWidth(34)
-        settings_btn.clicked.connect(self._open_settings)
-        hdr.addWidget(settings_btn)
-
-        hide_btn = QPushButton("—")
-        hide_btn.setToolTip("Hide to tray (keep running)")
-        hide_btn.setFixedWidth(34)
-        hide_btn.clicked.connect(self.hide)
-        hdr.addWidget(hide_btn)
-
-        lay.addLayout(hdr)
-
-        # ---- Command + Voice row ----
-        cmd_row = QHBoxLayout()
-        cmd_row.setSpacing(8)
-
-        self.voice_btn = QPushButton("🎤 Voice")
-        self.voice_btn.setObjectName("VoiceBtn")
-        self.voice_btn.setToolTip("Toggle hands-free voice control (PipeWire mic + VAD)")
-        self.voice_btn.setProperty("active", False)
-        self.voice_btn.clicked.connect(lambda: self.engine.toggle_voice())
-        cmd_row.addWidget(self.voice_btn)
-
-        self.live_btn = QPushButton("⚡ Live")
-        self.live_btn.setObjectName("LiveBtn")
-        self.live_btn.setToolTip("Toggle always-on Gemini Live / OpenAI Realtime session")
-        self.live_btn.setProperty("active", False)
-        self.live_btn.clicked.connect(lambda: self.engine.toggle_live())
-        cmd_row.addWidget(self.live_btn)
+        # Spacer for painted status dot + halo on left
+        row.addSpacing(22)
 
         self.input_edit = QLineEdit()
-        self.input_edit.setPlaceholderText("Ask Freefall anything, or type 'scroll down', 'open X'...")
+        self.input_edit.setObjectName("PillInput")
+        self.input_edit.setPlaceholderText("Ask Freefall anything...")
         self.input_edit.returnPressed.connect(self._submit_text)
         self.input_edit.textEdited.connect(lambda _: self._bump_idle_timer())
-        cmd_row.addWidget(self.input_edit, stretch=1)
+        row.addWidget(self.input_edit, stretch=1)
 
-        run_btn = QPushButton("Run")
-        run_btn.clicked.connect(self._submit_text)
-        cmd_row.addWidget(run_btn)
+        self.mic_btn = CircleIconButton("mic", size=36)
+        self.mic_btn.setToolTip("Talk (Alt + Space)")
+        self.mic_btn.clicked.connect(lambda: self.engine.toggle_voice())
+        row.addWidget(self.mic_btn)
 
-        self.stop_btn = QPushButton("Stop")
-        self.stop_btn.setObjectName("StopBtn")
-        self.stop_btn.setToolTip("Stop immediately (Esc twice anywhere also stops)")
-        self.stop_btn.clicked.connect(self.engine.stop_all)
-        cmd_row.addWidget(self.stop_btn)
+        self.stop_btn = CircleIconButton("stop", size=36)
+        self.stop_btn.setToolTip("Stop (Esc twice anywhere)")
+        self.stop_btn.clicked.connect(self._on_stop_clicked)
+        row.addWidget(self.stop_btn)
 
-        lay.addLayout(cmd_row)
+        self.more_btn = CircleIconButton("more", size=28)
+        self.more_btn.setToolTip("Model, Mode & Settings")
+        self.more_btn.clicked.connect(self._show_more_menu)
+        row.addWidget(self.more_btn)
 
-        # ---- Mic level meter ----
-        self.mic_bar = QProgressBar()
-        self.mic_bar.setRange(0, 100)
-        self.mic_bar.setTextVisible(False)
-        self.mic_bar.setValue(0)
-        lay.addWidget(self.mic_bar)
+        lay.addLayout(row)
 
-        # ---- Confirmation pill (shown only when SafetyGate asks) ----
+        # ---- Subtle 1-line subtitle (hidden when idle so pill stays 58px!) ----
+        self.sub_lbl = QLabel("")
+        self.sub_lbl.setObjectName("SubStatus")
+        self.sub_lbl.hide()
+        lay.addWidget(self.sub_lbl)
+
+        # ---- Confirmation pill (only appears for risky actions) ----
         self.confirm_frame = QFrame()
-        self.confirm_frame.setObjectName("ConfirmBanner")
+        self.confirm_frame.setObjectName("ConfirmPill")
         c_lay = QHBoxLayout(self.confirm_frame)
         c_lay.setContentsMargins(10, 6, 10, 6)
+        c_lay.setSpacing(8)
         self.confirm_lbl = QLabel("")
         self.confirm_lbl.setWordWrap(True)
         c_lay.addWidget(self.confirm_lbl, stretch=1)
-        self.confirm_cancel_btn = QPushButton("Cancel")
-        self.confirm_cancel_btn.clicked.connect(lambda: self._reply_confirm(False))
-        self.confirm_ok_btn = QPushButton("Allow Now")
-        self.confirm_ok_btn.clicked.connect(lambda: self._reply_confirm(True))
-        c_lay.addWidget(self.confirm_cancel_btn)
-        c_lay.addWidget(self.confirm_ok_btn)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(lambda: self._reply_confirm(False))
+        ok_btn = QPushButton("Allow")
+        ok_btn.clicked.connect(lambda: self._reply_confirm(True))
+        c_lay.addWidget(cancel_btn)
+        c_lay.addWidget(ok_btn)
         self.confirm_frame.hide()
         lay.addWidget(self.confirm_frame)
 
-        # ---- Activity log ----
-        self.log_box = QPlainTextEdit()
-        self.log_box.setReadOnly(True)
-        self.log_box.setMaximumHeight(92)
-        self.log_box.setPlaceholderText("Ready. Press Voice for hands-free control, or type a command. Esc twice anywhere stops everything.")
-        lay.addWidget(self.log_box)
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        self._refresh_mode_buttons()
+        w, h = self.width(), self.height()
+        radius = min(28.0, h / 2.0)
+        rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+
+        accent = QColor(STATE_COLORS.get(self._current_state, "#64748b"))
+
+        # Frosted dark pill surface
+        p.setBrush(QColor(15, 20, 30, 240))
+        border = QColor(accent) if self._current_state in ("Listening", "Thinking", "Working", "Error") else QColor(255, 255, 255)
+        border.setAlpha(140 if self._current_state in ("Listening", "Thinking", "Working", "Error") else 34)
+        p.setPen(QPen(border, 1.2))
+        p.drawRoundedRect(rect, radius, radius)
+
+        # Subtle glowing status dot on the left (aligned to top row center y=29)
+        dot_x, dot_y = 20.0, 29.0
+        if self._current_state in ("Listening", "Thinking", "Working"):
+            halo = QColor(accent)
+            halo.setAlpha(75)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(halo)
+            r_halo = 8.0 + min(4.0, self._mic_level * 12.0)
+            p.drawEllipse(QRectF(dot_x - r_halo, dot_y - r_halo, r_halo * 2, r_halo * 2))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(accent)
+        p.drawEllipse(QRectF(dot_x - 4.2, dot_y - 4.2, 8.4, 8.4))
+
+        # Subtle live mic energy underline along bottom edge while listening
+        if self._mic_level > 0.01 and (self.engine._voice_on or self.engine._live_on):
+            bar_w = max(24.0, min(w - 60.0, (w - 60.0) * min(1.0, self._mic_level * 3.0)))
+            bar_x = (w - bar_w) / 2.0
+            glow_bar = QColor("#22c55e")
+            glow_bar.setAlpha(200)
+            p.setBrush(glow_bar)
+            p.drawRoundedRect(QRectF(bar_x, h - 4.0, bar_w, 2.2), 1.1, 1.1)
+
+        p.end()
+
+    def _update_pill_size(self) -> None:
+        h = 58
+        if self.sub_lbl.isVisible():
+            h += 22
+        if self.confirm_frame.isVisible():
+            h += 48
+        self.setFixedSize(520, h)
+        self.update()
 
     def _connect_signals(self) -> None:
         self.engine.state_changed.connect(self._on_state)
-        self.engine.log_line.connect(self._append_log)
-        self.engine.transcript_updated.connect(lambda t: self.input_edit.setText(t))
-        self.engine.mic_level.connect(lambda lvl: self.mic_bar.setValue(int(min(100, lvl * 220))))
+        self.engine.log_line.connect(self._on_log)
+        self.engine.transcript_updated.connect(self._on_transcript)
+        self.engine.mic_level.connect(self._on_mic_level)
         self.engine.overlay_target.connect(lambda gx, gy, lbl, col: self.overlay.show_target(gx, gy, lbl, color=col))
         self.engine.confirm_needed.connect(self._show_confirm)
         self.engine.confirm_cleared.connect(self._hide_confirm)
@@ -570,29 +639,77 @@ class FreefallWindow(QWidget):
         self.engine.live_toggled.connect(self._on_live_toggled)
         self.engine.task_driving.connect(self._on_task_driving)
         self.engine.models_discovered.connect(self._on_models_discovered)
-        self.engine.say_received.connect(lambda s: self._append_log(f"💬 {s}"))
+        self.engine.say_received.connect(lambda s: self._set_substatus(s, persist=False))
+        self.engine.error_occurred.connect(lambda e: self._set_substatus(e[:90], persist=False))
 
     def _setup_tray(self) -> None:
         self.tray = QSystemTrayIcon(_make_tray_icon("#38bdf8"), self)
         menu = QMenu()
+        a_talk = QAction("Talk (Alt + Space)", self)
+        a_talk.triggered.connect(lambda: self._summon_and_talk("voice"))
         a_show = QAction("Show / Hide Bar", self)
         a_show.triggered.connect(self._toggle_visible)
-        a_voice = QAction("Toggle Hands-Free Voice", self)
-        a_voice.triggered.connect(lambda: self.engine.toggle_voice())
-        a_live = QAction("Toggle Live Mode", self)
-        a_live.triggered.connect(lambda: self.engine.toggle_live())
-        a_stop = QAction("Emergency Stop", self)
-        a_stop.triggered.connect(self.engine.stop_all)
+        a_live = QAction("Toggle Live Realtime Mode", self)
+        a_live.triggered.connect(lambda: self._summon_and_talk("live"))
+        a_stop = QAction("Stop", self)
+        a_stop.triggered.connect(self._on_stop_clicked)
         a_settings = QAction("Settings...", self)
         a_settings.triggered.connect(self._open_settings)
         a_quit = QAction("Quit Freefall", self)
         a_quit.triggered.connect(self._quit_app)
-        for act in (a_show, a_voice, a_live, a_stop, a_settings, a_quit):
+        for act in (a_talk, a_show, a_live, a_stop, a_settings, a_quit):
             menu.addAction(act)
         self.tray.setContextMenu(menu)
-        self.tray.setToolTip("Freefall — Voice & Screen Agent")
+        self.tray.setToolTip("Freefall — Alt+Space to talk")
         self.tray.activated.connect(lambda reason: self._toggle_visible() if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
         self.tray.show()
+
+    def _show_more_menu(self) -> None:
+        self._idle_timer.stop()
+        menu = QMenu(self)
+        mode = self.prefs.get("mode", "drive")
+        a_mode = QAction(f"Mode: {'Drive ✓' if mode == 'drive' else 'Dry-run'} (click to switch)", self)
+        a_mode.triggered.connect(lambda: self._set_mode("dry-run" if mode == "drive" else "drive"))
+        menu.addAction(a_mode)
+
+        a_live = QAction("Live Realtime Mode" + (" ✓" if self.engine._live_on else ""), self)
+        a_live.triggered.connect(lambda: self.engine.toggle_live())
+        menu.addAction(a_live)
+
+        menu.addSeparator()
+        m_sub = menu.addMenu(f"Model: {self.prefs.get('provider', '')}")
+        for spec in self._planner_models[:12]:
+            act = QAction(("✓ " if spec == self.prefs.get("provider") else "   ") + spec, self)
+            act.triggered.connect(lambda checked=False, s=spec: self._pick_model(s))
+            m_sub.addAction(act)
+
+        menu.addSeparator()
+        a_settings = QAction("Settings & API Keys...", self)
+        a_settings.triggered.connect(self._open_settings)
+        menu.addAction(a_settings)
+
+        a_hide = QAction("Hide to Tray", self)
+        a_hide.triggered.connect(self.hide)
+        menu.addAction(a_hide)
+
+        a_quit = QAction("Quit Freefall", self)
+        a_quit.triggered.connect(self._quit_app)
+        menu.addAction(a_quit)
+
+        menu.exec(self.more_btn.mapToGlobal(self.more_btn.rect().bottomLeft()))
+        self._bump_idle_timer()
+
+    def _pick_model(self, spec: str) -> None:
+        self.prefs["provider"] = spec
+        save_ui_prefs(self.prefs)
+        self.engine.update_prefs(self.prefs)
+        self._set_substatus(f"Model: {spec}")
+
+    def _set_mode(self, mode: str) -> None:
+        self.prefs["mode"] = mode
+        save_ui_prefs(self.prefs)
+        self.engine.update_prefs(self.prefs)
+        self._set_substatus("Mode: Drive" if mode == "drive" else "Mode: Dry-run (preview)")
 
     def _position_top_center(self) -> None:
         screen = QApplication.primaryScreen()
@@ -601,75 +718,91 @@ class FreefallWindow(QWidget):
             self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 28)
 
     # ------------------------------------------------------------ UI handlers
-    def _set_mode(self, mode: str) -> None:
-        self.prefs["mode"] = mode
-        save_ui_prefs(self.prefs)
-        self.engine.update_prefs(self.prefs)
-        self._refresh_mode_buttons()
-        self._append_log(f"Mode switched to {'Drive (real mouse & keyboard)' if mode == 'drive' else 'Dry-run (preview only)'}")
-
-    def _refresh_mode_buttons(self) -> None:
-        is_drive = self.prefs.get("mode", "dry-run") == "drive"
-        self.dry_btn.setProperty("active", not is_drive)
-        self.drive_btn.setProperty("active", is_drive)
-        for btn in (self.dry_btn, self.drive_btn):
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
-
-    def _on_display_changed(self) -> None:
-        data = self.display_cb.currentData()
-        val = int(data) if data is not None else 0
-        self.prefs["display"] = val
-        save_ui_prefs(self.prefs)
-        self.engine.update_prefs(self.prefs)
-
-    def _on_quick_model_changed(self, text: str) -> None:
-        spec = text.strip()
-        if not spec or ":" not in spec:
-            return
-        if spec != self.prefs.get("provider"):
-            self.prefs["provider"] = spec
-            save_ui_prefs(self.prefs)
-            self.engine.update_prefs(self.prefs)
-
-    def _on_models_discovered(self, planner: list[str], live: list[str]) -> None:
-        self._planner_models = list(planner)
-        self._live_models = list(live)
-        cur = self.model_cb.currentText()
-        self.model_cb.blockSignals(True)
-        self.model_cb.clear()
-        self.model_cb.addItems(self._planner_models)
-        self.model_cb.setCurrentText(cur)
-        self.model_cb.blockSignals(False)
-        if self._active_settings_dlg is not None:
-            self._active_settings_dlg.update_discovered_models(self._planner_models, self._live_models)
-
-    def _on_task_driving(self, driving: bool) -> None:
-        if driving:
-            self._was_visible_before_drive = self.isVisible()
-            if self._was_visible_before_drive:
-                self.hide()
-        else:
-            if self._was_visible_before_drive:
-                self.show()
-
     def _submit_text(self) -> None:
         text = self.input_edit.text().strip()
         if not text:
             return
         self.input_edit.clear()
+        self._set_substatus(text, persist=True)
         self.engine.run_text(text)
+
+    def _on_stop_clicked(self) -> None:
+        self.engine.stop_all()
+        self._clear_substatus()
+
+    def _on_mic_level(self, lvl: float) -> None:
+        self._mic_level = lvl
+        if self.isVisible():
+            self.update()
+
+    def _on_transcript(self, text: str) -> None:
+        self.input_edit.setText(text)
+        self._set_substatus(f"Heard: {text}", persist=True)
+
+    def _on_log(self, line: str) -> None:
+        self._log_history.append(line)
+        if len(self._log_history) > 200:
+            del self._log_history[:-200]
+        # Only show concise, user-relevant status lines in the minimal pill
+        if line.startswith(("Instant:", "Result (", "Live act:", "Error:", "Live error:", "Freefall:")):
+            clean = line.replace("Instant: ", "").replace("Live act: ", "")
+            self._set_substatus(clean[:90], persist=False)
+
+    def _set_substatus(self, text: str, *, persist: bool = False) -> None:
+        clean = (text or "").strip()
+        if not clean:
+            self._clear_substatus()
+            return
+        self.sub_lbl.setText(clean)
+        if not self.sub_lbl.isVisible():
+            self.sub_lbl.show()
+            self._update_pill_size()
+        if persist:
+            self._sub_clear_timer.stop()
+        else:
+            self._sub_clear_timer.start()
+
+    def _clear_substatus(self) -> None:
+        if self.sub_lbl.isVisible():
+            self.sub_lbl.hide()
+            self.sub_lbl.setText("")
+            self._update_pill_size()
 
     def _on_state(self, state: str) -> None:
         self._current_state = state
-        self.status_lbl.setText(state)
         color = STATE_COLORS.get(state, "#64748b")
-        self.orb.setStyleSheet(f"color: {color}; font-size: 15px;")
         self.tray.setIcon(_make_tray_icon(color))
+        active_job = state in ("Listening", "Thinking", "Working", "Waiting", "Waiting for you")
+        self.stop_btn.set_active(active_job)
+        if state == "Listening":
+            self.input_edit.setPlaceholderText("Listening... speak naturally")
+        elif state == "Thinking":
+            self.input_edit.setPlaceholderText("Thinking...")
+        elif state == "Working":
+            self.input_edit.setPlaceholderText("Acting...")
+        else:
+            self.input_edit.setPlaceholderText("Ask Freefall anything...")
+        self.update()
         if state in ("Idle", "Done", "Paused"):
             self._bump_idle_timer()
         else:
             self._idle_timer.stop()
+
+    def _on_voice_toggled(self, active: bool) -> None:
+        self.mic_btn.set_active(active or self.engine._live_on)
+        self.stop_btn.set_active(active or self.engine._live_on)
+        if not active:
+            self._mic_level = 0.0
+            self.update()
+
+    def _on_live_toggled(self, active: bool) -> None:
+        self.mic_btn.set_active(active or self.engine._voice_on)
+        self.stop_btn.set_active(active or self.engine._voice_on)
+        if active:
+            self._set_substatus("Live mode active", persist=True)
+        else:
+            self._mic_level = 0.0
+            self.update()
 
     def _bump_idle_timer(self) -> None:
         if (
@@ -698,22 +831,20 @@ class FreefallWindow(QWidget):
         ):
             self.hide()
 
-    def _on_voice_toggled(self, active: bool) -> None:
-        self.voice_btn.setProperty("active", active)
-        self.voice_btn.setText("🎤 Listening..." if active else "🎤 Voice")
-        self.voice_btn.style().unpolish(self.voice_btn)
-        self.voice_btn.style().polish(self.voice_btn)
+    def _on_models_discovered(self, planner: list[str], live: list[str]) -> None:
+        self._planner_models = list(planner)
+        self._live_models = list(live)
+        if self._active_settings_dlg is not None:
+            self._active_settings_dlg.update_discovered_models(self._planner_models, self._live_models)
 
-    def _on_live_toggled(self, active: bool) -> None:
-        self.live_btn.setProperty("active", active)
-        self.live_btn.setText("⚡ Live ON" if active else "⚡ Live")
-        self.live_btn.style().unpolish(self.live_btn)
-        self.live_btn.style().polish(self.live_btn)
-
-    def _append_log(self, line: str) -> None:
-        self.log_box.appendPlainText(line)
-        sb = self.log_box.verticalScrollBar()
-        sb.setValue(sb.maximum())
+    def _on_task_driving(self, driving: bool) -> None:
+        if driving:
+            self._was_visible_before_drive = self.isVisible()
+            if self._was_visible_before_drive:
+                self.hide()
+        else:
+            if self._was_visible_before_drive:
+                self.show()
 
     def _show_confirm(self, cid: str, summary: str, countdown: int) -> None:
         self._pending_confirm_id = cid
@@ -721,6 +852,7 @@ class FreefallWindow(QWidget):
         self._confirm_summary = summary
         self.confirm_lbl.setText(f"Confirm ({countdown}s): {summary}")
         self.confirm_frame.show()
+        self._update_pill_size()
         self._confirm_timer.start()
         self.show()
         self.raise_()
@@ -735,7 +867,9 @@ class FreefallWindow(QWidget):
     def _hide_confirm(self) -> None:
         self._confirm_timer.stop()
         self._pending_confirm_id = None
-        self.confirm_frame.hide()
+        if self.confirm_frame.isVisible():
+            self.confirm_frame.hide()
+            self._update_pill_size()
 
     def _reply_confirm(self, approved: bool) -> None:
         cid = self._pending_confirm_id
@@ -743,26 +877,25 @@ class FreefallWindow(QWidget):
             self.engine.reply_confirm(cid, approved)
 
     def _open_settings(self) -> None:
+        self._idle_timer.stop()
         dlg = SettingsDialog(
             self.prefs,
             self,
             planner_models=self._planner_models,
             live_models=self._live_models,
             on_fetch=self.engine.fetch_models,
+            log_history=self._log_history[-80:],
         )
         self._active_settings_dlg = dlg
         try:
             if dlg.exec() == QDialog.DialogCode.Accepted:
                 self.prefs = dict(dlg.prefs)
                 self.engine.update_prefs(self.prefs)
-                self.model_cb.blockSignals(True)
-                self.model_cb.setCurrentText(self.prefs.get("provider", ""))
-                self.model_cb.blockSignals(False)
-                self._append_log(f"Settings saved: provider={self.prefs['provider']} stt={self.prefs['stt']}")
-                # Refresh models in case a new API key was just added
+                self._set_substatus(f"Saved: {self.prefs['provider']}")
                 self.engine.fetch_models()
         finally:
             self._active_settings_dlg = None
+            self._bump_idle_timer()
 
     def _toggle_visible(self) -> None:
         if self.isVisible():
@@ -775,8 +908,8 @@ class FreefallWindow(QWidget):
             self.input_edit.setFocus()
             self._bump_idle_timer()
 
-    def _summon_and_talk(self, prefer: str = "live") -> None:
-        """One-shortcut toggle: bring bar up & start talking, or stop & tuck to tray."""
+    def _summon_and_talk(self, prefer: str = "voice") -> None:
+        """One-shortcut toggle: bring pill up & start listening, or stop & tuck to tray."""
         if self.engine._live_on or self.engine._voice_on:
             self.engine.stop_all()
             self._idle_timer.stop()
@@ -786,18 +919,7 @@ class FreefallWindow(QWidget):
         self.show()
         self.raise_()
         self.activateWindow()
-        if prefer == "voice":
-            self.engine.toggle_voice(True)
-            return
-        # Prefer Live mode when its API key is present; otherwise use hands-free Voice
-        cfg = self.engine._make_config()
-        live_spec = cfg.live_provider or ""
-        live_vendor = live_spec.partition(":")[0].strip().lower()
-        has_live_key = (
-            (live_vendor in {"openai-realtime", "realtime", "openai"} and bool(cfg.api_key("openai")))
-            or (live_vendor in {"gemini-live", "gemini"} and bool(cfg.api_key("gemini")))
-        )
-        if has_live_key:
+        if prefer == "live":
             self.engine.toggle_live(True)
         else:
             self.engine.toggle_voice(True)
@@ -850,10 +972,13 @@ class FreefallWindow(QWidget):
         self._bump_idle_timer()
         super().keyPressEvent(event)
 
-    # ------------------------------------------------------- drag frameless bar
+    # ------------------------------------------------------- drag frameless pill
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+        elif event.button() == Qt.MouseButton.RightButton:
+            self._show_more_menu()
             event.accept()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
@@ -882,7 +1007,6 @@ def main(argv: list[str] | None = None) -> int:
     app.setDesktopFileName("freefall")
     app.setQuitOnLastWindowClosed(False)
 
-    # Allow clean Ctrl+C shutdown from terminal
     signal.signal(signal.SIGINT, lambda *_: app.quit())
     tick = QTimer()
     tick.start(250)

@@ -91,6 +91,7 @@ class FreefallEngine(QObject):
         self._active_brain: Brain | None = None
         self._voice_on = False
         self._live_on = False
+        self._tts_mute_until = 0.0
 
         # Start global listen-only Esc x2 + user-input monitor right away!
         self._start_monitor()
@@ -361,6 +362,7 @@ class FreefallEngine(QObject):
                     spoken = msg[5:].strip()
                     self.say_received.emit(spoken)
                     if self.prefs.get("speak_replies"):
+                        self._tts_mute_until = time.monotonic() + max(1.4, len(spoken) * 0.075)
                         speak_text(spoken)
 
             brain = Brain(
@@ -447,18 +449,19 @@ class FreefallEngine(QObject):
             self.state_changed.emit("Error")
             return
 
-        vad = EnergyVAD(threshold=0.015, silence_ms=650, min_speech_ms=240)
-        self.log_line.emit(f"Hands-free voice ON ({stt.name}) — speak naturally, say 'stop listening' to turn off")
+        vad = EnergyVAD(threshold=0.011, silence_ms=520, min_speech_ms=200)
+        self.log_line.emit(f"Listening ({stt.name}) — speak naturally")
         self.state_changed.emit("Listening")
 
         try:
             async for chunk, rate in mic_chunks(rate=16000, chunk_ms=30):
                 if not self._voice_on:
                     break
-                self.mic_level.emit(pcm_rms(chunk))
-                # Pause VAD listening while a task is actively executing so TTS/clicks don't self-trigger
-                if self._active_task is not None and not self._active_task.done():
+                # Mute mic while a task is running or local TTS is speaking
+                if (self._active_task is not None and not self._active_task.done()) or time.monotonic() < self._tts_mute_until:
+                    self.mic_level.emit(0.0)
                     continue
+                self.mic_level.emit(pcm_rms(chunk))
                 utterance = vad.feed(chunk, rate)
                 if utterance is None:
                     continue

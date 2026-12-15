@@ -720,7 +720,7 @@ def build_parser() -> argparse.ArgumentParser:
     app_p.set_defaults(func=cmd_app)
 
     summon_p = sub.add_parser("summon", help="bring up hovering Freefall bar & start talking (or stop & hide to tray)")
-    summon_p.add_argument("--voice", action="store_true", help="prefer VAD voice mode over Live mode")
+    summon_p.add_argument("--live", action="store_true", help="use experimental realtime Live mode instead of Voice mode")
     summon_p.set_defaults(func=cmd_summon)
 
     ctl_p = sub.add_parser("ctl", help="send an instant IPC command to the running Freefall app (for hotkeys)")
@@ -797,13 +797,14 @@ def cmd_summon(args) -> int:
     import subprocess
     from .ui.ipc import send_ctl
 
-    action = "summon_voice" if getattr(args, "voice", False) else "summon"
+    use_live = bool(getattr(args, "live", False))
+    action = "summon" if use_live else "summon_voice"
     res = send_ctl(action)
     if res.get("ok"):
         return 0
     # App not running yet: launch it detached in floating + talking mode!
     exe = shutil.which("freefall") or sys.argv[0]
-    flag = "--voice" if getattr(args, "voice", False) else "--live"
+    flag = "--live" if use_live else "--voice"
     subprocess.Popen([exe, "app", flag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     return 0
 
