@@ -1,6 +1,10 @@
-# Tandem
+<p align="center">
+  <img src="assets/tandem-icon.png" alt="Tandem icon" width="120">
+</p>
 
-**Talk to your Linux desktop, and let it do the clicking.**
+<h1 align="center">Tandem</h1>
+
+<p align="center"><b>Talk to your Linux desktop, and let it do the clicking.</b></p>
 
 Voice-driven desktop control shouldn't be locked behind a Mac and a $100/month subscription. **Tandem** brings effortless, hands-free accessibility to everyone — *yes, even Linux users*.
 

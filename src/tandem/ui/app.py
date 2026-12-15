@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import os
+from pathlib import Path
 import signal
 import sys
 import time
@@ -177,16 +178,31 @@ QCheckBox {
 """
 
 
-def _make_tray_icon(color_hex: str = "#38bdf8") -> QIcon:
+_TRAY_ASSET = Path(__file__).with_name("tandem-tray.png")
+
+
+def _make_tray_icon(status_hex: str | None = None) -> QIcon:
     pm = QPixmap(64, 64)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(color_hex))
-    p.drawEllipse(8, 8, 48, 48)
-    p.setBrush(QColor("#0f172a"))
-    p.drawEllipse(22, 22, 20, 20)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    if _TRAY_ASSET.is_file():
+        base = QPixmap(str(_TRAY_ASSET)).scaled(
+            64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+        )
+        p.drawPixmap(0, 0, base)
+    else:
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(status_hex or "#38bdf8"))
+        p.drawEllipse(8, 8, 48, 48)
+        p.setBrush(QColor("#0f172a"))
+        p.drawEllipse(22, 22, 20, 20)
+    # Crisp glowing state badge dot in bottom-right only when actively listening/thinking/acting/error
+    if status_hex:
+        p.setPen(QPen(QColor("#0b101b"), 3.0))
+        p.setBrush(QColor(status_hex))
+        p.drawEllipse(QRectF(42, 42, 18, 18))
     p.end()
     return QIcon(pm)
 
@@ -882,7 +898,7 @@ class TandemWindow(QWidget):
         self.engine.error_occurred.connect(lambda e: self._set_substatus(e[:90], persist=False))
 
     def _setup_tray(self) -> None:
-        self.tray = QSystemTrayIcon(_make_tray_icon("#38bdf8"), self)
+        self.tray = QSystemTrayIcon(_make_tray_icon(None), self)
         menu = QMenu()
         a_talk = QAction("Talk (Alt + Space)", self)
         a_talk.triggered.connect(lambda: self._summon_and_talk("voice"))
@@ -1009,8 +1025,8 @@ class TandemWindow(QWidget):
         self._current_state = state
         self.glyph.set_state(state)
         self.state_chip.set_badge(state, dots=int(self._anim_phase * 2.5))
-        color = STATE_COLORS.get(state, "#64748b")
-        self.tray.setIcon(_make_tray_icon(color))
+        badge = STATE_COLORS.get(state) if state in ("Listening", "Thinking", "Working", "Error", "Done") else None
+        self.tray.setIcon(_make_tray_icon(badge))
         active_job = state in ("Listening", "Thinking", "Working", "Waiting", "Waiting for you")
         self.stop_btn.set_active(active_job)
         if state == "Listening":
@@ -1237,6 +1253,7 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication(argv or sys.argv)
     app.setApplicationName("tandem")
     app.setDesktopFileName("tandem")
+    app.setWindowIcon(_make_tray_icon(None))
     app.setQuitOnLastWindowClosed(False)
 
     signal.signal(signal.SIGINT, lambda *_: app.quit())
