@@ -185,11 +185,17 @@ async def _local_servers(cfg: Config) -> list[tuple[str, str]]:
     import httpx
 
     out = []
-    async with httpx.AsyncClient(timeout=0.5) as c:
-        for vendor in ("ollama", "lmstudio", "vllm"):
+    seen_urls: set[str] = set()
+    async with httpx.AsyncClient(timeout=1.0) as c:
+        for vendor in ("ollama", "lmstudio", "vllm", "openai-compatible"):
             url = cfg.base_url(vendor)
+            if not url or (vendor == "openai-compatible" and url in seen_urls):
+                continue
+            seen_urls.add(url)
+            key = cfg.api_key(vendor)
+            headers = {"Authorization": f"Bearer {key}"} if key else {}
             try:
-                r = await c.get(f"{url}/models")
+                r = await c.get(f"{url}/models", headers=headers)
                 n = len(r.json().get("data", [])) if r.status_code == 200 else 0
                 out.append((vendor, f"reachable at {url} ({n} models)"))
             except Exception:

@@ -145,6 +145,9 @@ class TandemEngine(QObject):
                 "display": int(self.prefs.get("display", 0)),
             }
         )
+        custom_url = (self.prefs.get("openai_compatible_base_url") or "").strip()
+        if custom_url:
+            cfg.base_urls["openai-compatible"] = custom_url.rstrip("/")
         cfg.live_provider = self.prefs.get("live_provider", cfg.live_provider)
         cfg.dry_run = self.prefs.get("mode", "dry-run") != "drive"
         cfg.runs_dir = str(Path.home() / ".local" / "share" / "tandem" / "runs")

@@ -518,9 +518,19 @@ class SettingsDialog(QDialog):
         p_row.addWidget(self.provider_cb, stretch=1)
         if on_fetch is not None:
             fetch_btn = QPushButton("Fetch API Models")
-            fetch_btn.clicked.connect(on_fetch)
+            fetch_btn.clicked.connect(lambda _checked=False: on_fetch(self.local_url_edit.text().strip()))
             p_row.addWidget(fetch_btn)
         form.addRow("Planner model:", p_row)
+
+        self.local_url_edit = QLineEdit()
+        self.local_url_edit.setPlaceholderText("http://localhost:8000/v1 (llama.cpp / vLLM / LAN server)")
+        cur_local_url = (self.prefs.get("openai_compatible_base_url") or "").strip()
+        if not cur_local_url:
+            cfg_url = load_config().base_url("openai-compatible")
+            if cfg_url and cfg_url != "http://localhost:8000/v1":
+                cur_local_url = cfg_url
+        self.local_url_edit.setText(cur_local_url)
+        form.addRow("OpenAI-compat URL:", self.local_url_edit)
 
         self.live_cb = QComboBox()
         self.live_cb.setEditable(True)
@@ -647,6 +657,7 @@ class SettingsDialog(QDialog):
 
     def _save(self) -> None:
         self.prefs["provider"] = self.provider_cb.currentText().strip()
+        self.prefs["openai_compatible_base_url"] = self.local_url_edit.text().strip().rstrip("/")
         self.prefs["live_provider"] = self.live_cb.currentText().strip()
         self.prefs["stt"] = self.stt_cb.currentText().strip()
         self.prefs["decider"] = self.decider_cb.currentText().strip()
@@ -1238,6 +1249,13 @@ class TandemWindow(QWidget):
         if cid is not None:
             self.engine.reply_confirm(cid, approved)
 
+    def _fetch_models_from_settings(self, local_url: str = "") -> None:
+        url = (local_url or "").strip().rstrip("/")
+        if url != (self.prefs.get("openai_compatible_base_url") or ""):
+            self.prefs["openai_compatible_base_url"] = url
+            self.engine.update_prefs({"openai_compatible_base_url": url})
+        self.engine.fetch_models()
+
     def _open_settings(self) -> None:
         self._idle_timer.stop()
         dlg = SettingsDialog(
@@ -1245,7 +1263,7 @@ class TandemWindow(QWidget):
             self,
             planner_models=self._planner_models,
             live_models=self._live_models,
-            on_fetch=self.engine.fetch_models,
+            on_fetch=self._fetch_models_from_settings,
             log_history=self._log_history[-80:],
         )
         self._active_settings_dlg = dlg

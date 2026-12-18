@@ -333,6 +333,7 @@ class LineParser:
     buffer: str = ""
     count: int = 0
     in_fence: bool = False
+    in_think: bool = False
     prose: list[str] = field(default_factory=list)
     space: str = PIXELS
 
@@ -357,7 +358,31 @@ class LineParser:
         return self._line(line) if line.strip() else []
 
     def _line(self, line: str) -> list[Parsed]:
+        # Ignore <think>...</think> reasoning blocks emitted by local thinking models.
+        while True:
+            if self.in_think:
+                end = line.lower().find("</think>")
+                if end == -1:
+                    if line.strip():
+                        self.prose.append(line.strip())
+                    return []
+                line = line[end + len("</think>"):]
+                self.in_think = False
+            start = line.lower().find("<think>")
+            if start == -1:
+                break
+            before = line[:start]
+            after = line[start + len("<think>"):]
+            end = after.lower().find("</think>")
+            if end != -1:
+                line = before + after[end + len("</think>"):]
+                continue
+            self.in_think = True
+            line = before
+            break
         stripped = line.strip()
+        if not stripped:
+            return []
         if stripped.startswith("```"):
             self.in_fence = not self.in_fence
             rest = stripped.lstrip("`").strip()

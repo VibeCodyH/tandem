@@ -151,3 +151,34 @@ def test_gemini_thinking_defaults_and_400_retry(mock, monkeypatch):
     p = get_provider("gemini:gemini-3.5-flash-lite", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
     assert collect(p) == ["wait 1\n"]
     assert len(seen) == 2 and p.thinking is None
+
+
+def test_fetch_local_discovers_openai_compatible(monkeypatch):
+    from tandem.config import Config
+    from tandem.providers import discovery
+
+    seen_urls: list[str] = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers=None):
+            seen_urls.append(url)
+            if url == "http://10.0.0.77:8099/v1/models":
+                return httpx.Response(200, json={"data": [{"id": "qwen4-35b-a3b"}]})
+            raise httpx.ConnectError("refused")
+
+    monkeypatch.setattr(discovery.httpx, "AsyncClient", FakeClient)
+    cfg = Config()
+    cfg.base_urls["openai-compatible"] = "http://10.0.0.77:8099/v1"
+    out = asyncio.run(discovery._fetch_local(cfg))
+    assert out == ["openai-compatible:qwen4-35b-a3b"]
+    assert "http://10.0.0.77:8099/v1/models" in seen_urls
+    assert "http://localhost:8000/v1/models" in seen_urls

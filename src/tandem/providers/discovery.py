@@ -164,14 +164,20 @@ async def _fetch_openrouter(cfg: Config) -> list[str]:
 
 async def _fetch_local(cfg: Config) -> list[str]:
     out: list[str] = []
-    async with httpx.AsyncClient(timeout=1.5) as c:
-        for vendor in ("ollama", "lmstudio"):
+    seen_urls: set[str] = set()
+    async with httpx.AsyncClient(timeout=2.0) as c:
+        for vendor in ("openai-compatible", "ollama", "lmstudio", "vllm"):
             base = cfg.base_url(vendor)
+            if not base or base in seen_urls:
+                continue
+            seen_urls.add(base)
+            key = cfg.api_key(vendor)
+            headers = {"Authorization": f"Bearer {key}"} if key else {}
             try:
-                r = await c.get(f"{base}/models")
+                r = await c.get(f"{base}/models", headers=headers)
                 if r.status_code == 200:
                     for m in r.json().get("data", []):
-                        if m.get("id"):
+                        if isinstance(m, dict) and m.get("id"):
                             out.append(f"{vendor}:{m['id']}")
             except Exception:
                 pass

@@ -81,3 +81,18 @@ def test_code_fences_and_flush():
     out = parse_all(text)
     assert [c.verb for c in out] == ["click", "press", "done"]
     assert [c.index for c in out] == [0, 1, 2]
+
+
+def test_think_blocks_are_ignored():
+    text = (
+        "<think>\n"
+        "Maybe I should click 99 99\n"
+        "open \"https://wrong.example\"\n"
+        "</think>\n"
+        "click 436 385\n"
+        "<think>quick check: press escape</think>done \"ok\"\n"
+    )
+    out = parse_all(text)
+    assert [c.verb for c in out] == ["click", "done"]
+    assert out[0].args["x"] == 436 and out[0].args["y"] == 385
+    assert out[1].args["text"] == "ok"
