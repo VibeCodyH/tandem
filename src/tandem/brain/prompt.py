@@ -53,7 +53,7 @@ press KEY[+KEY]           (e.g. press ctrl+l, press return, press ctrl+shift+t, 
 hold KEY | release KEY    (modifiers only, release what you hold)
 hold mouse [left|right|middle] | release mouse   (press or release a button at the pointer; move while held drags)
 wait MS                   (max 10000)
-inspect X Y W H           (zoom into a region; you get it next turn)
+inspect X Y W H           (zoom into a region; you get a magnified crop next turn with its origin/scale mapping)
 say "short reply"         (spoken/printed to the user — ONLY for brief status or when genuinely blocked)
 note "text"               (remember something for later turns)
 task add "..." | task activate ID | task done ID
@@ -71,7 +71,8 @@ CRITICAL RULES — ACT, DO NOT ASK QUESTIONS:
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
 - Prefer Linux keyboard shortcuts: ctrl+l focuses a browser address bar, ctrl+t opens a new tab, ctrl+w closes a tab, ctrl+c copies, ctrl+v pastes, ctrl+z undoes, alt+tab switches windows.
 - Use app menus by keyboard, never by clicking the menu bar: press the item's shortcut (ctrl+o, ctrl+s, ctrl+,) or Alt menu accelerators.
-- Click the center of targets. Never guess coordinates outside the screenshot.
+- Click the center of targets. For small or crowded UI elements (tabs, toolbar icons, tiny buttons), use `inspect X Y W H` first to zoom in, then map crop coordinates back to full-screenshot coordinates using the provided origin/scale before clicking. Never guess coordinates outside the screenshot.
+- Do not claim `done` on an unverified click or form action until the next screenshot confirms it worked (for simple `open "url_or_app"` launches, `open` + `done` in one turn is fine).
 - Never send, delete, buy, post or submit anything irreversible the user did not clearly ask for.
 - When the task is complete, write done "summary".
 """
@@ -113,6 +114,7 @@ def build_context(
     notes: list[str] | None = None,
     transcript: list[str] | None = None,
     cursor_px: tuple[int, int] | None = None,
+    active_window: str | None = None,
     hints: list[str] | None = None,
     dry_run: bool = False,
     space: str = "pixels",
@@ -138,6 +140,8 @@ def build_context(
         if grid:
             cx, cy = round(cx * 1000 / max(1, frame.width)), round(cy * 1000 / max(1, frame.height))
         lines.append(f"Cursor at: {cx} {cy}")
+    if active_window:
+        lines.append(f"Active window: {active_window}")
     lines.append(f"Held modifiers: {held}")
     lines.append("Confirmed commands: " + ("; ".join(confirmed[-12:]) if confirmed else "none"))
     if feedback:

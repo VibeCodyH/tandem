@@ -440,12 +440,12 @@ async def _run_async(args, cfg: Config) -> int:
     gate = SafetyGate(decider, threshold=cfg.risk_threshold, timeout_s=cfg.risk_timeout_s, mode=cfg.risk_check,
                       confirm=terminal_confirm, live=live)
     tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
-    from .act.ax import element_chain
+    from .act.ax import active_window, element_chain
 
     brain = Brain(
         provider=provider, decider=decider, ring=ring, executor=executor, gate=gate, clock=clock,
         telemetry=tele, tasks=tasks, killswitch=killswitch, printer=out, cursor=cursor_position,
-        ax_chain=element_chain,
+        ax_chain=element_chain, active_window=active_window,
         config=BrainConfig(max_turns=cfg.max_turns, max_seconds=cfg.max_seconds, max_tokens=cfg.max_tokens,
                            frames_per_turn=cfg.frames_per_turn, app_response_timeout_s=cfg.app_response_timeout_s,
                            coordinate_space=cfg.coordinate_space,

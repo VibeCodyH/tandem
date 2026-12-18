@@ -279,3 +279,63 @@ def is_trusted() -> bool:
         return bool(AS.AXIsProcessTrusted())
     except Exception:
         return False
+
+
+def active_window() -> str | None:
+    """Return a concise 'App — Title' label for the focused window, or None.
+
+    Ignores Tandem's own floating HUD/overlay windows and always fails soft.
+    """
+    if sys.platform == "darwin":
+        try:
+            from AppKit import NSWorkspace
+
+            app = NSWorkspace.sharedWorkspace().frontmostApplication()
+            name = str(app.localizedName() or "").strip() if app else ""
+            if name and name.lower() != "tandem":
+                return name
+        except Exception:
+            pass
+        return None
+
+    import json
+    import os
+    import shutil
+    import subprocess
+
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+        try:
+            r = subprocess.run(
+                ["hyprctl", "activewindow", "-j"],
+                capture_output=True,
+                text=True,
+                timeout=0.4,
+                check=False,
+            )
+            if r.returncode == 0 and r.stdout.strip().startswith("{"):
+                data = json.loads(r.stdout)
+                title = str(data.get("title") or "").strip()
+                cls = str(data.get("class") or data.get("initialClass") or "").strip()
+                if title in {"Tandem", "Tandem Overlay"}:
+                    return None
+                if cls and title:
+                    return f"{cls} — {title[:80]}"
+                return (cls or title[:80]) or None
+        except Exception:
+            pass
+
+    if os.environ.get("DISPLAY") and shutil.which("xdotool"):
+        try:
+            r = subprocess.run(
+                ["xdotool", "getactivewindow", "getwindowname"],
+                capture_output=True,
+                text=True,
+                timeout=0.4,
+                check=False,
+            )
+            title = (r.stdout or "").strip()
+            if r.returncode == 0 and title and title not in {"Tandem", "Tandem Overlay"}:
+                return title[:90]
+        except Exception:
+            pass
+    return None

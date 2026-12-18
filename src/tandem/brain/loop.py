@@ -115,6 +115,7 @@ class Brain:
         printer: Printer | Callable[[str], None] | None = None,
         cursor: Callable[[], tuple[float, float]] | None = None,
         ax_chain: Callable[[float, float], list] | None = None,
+        active_window: Callable[[], str | None] | None = None,
         user_idle: Callable[[], float] | None = None,
         pointer=None,
     ):
@@ -134,6 +135,7 @@ class Brain:
         self.print = printer or Printer(clock)
         self.cursor = cursor
         self.ax_chain = ax_chain
+        self.active_window = active_window
         self.user_idle = user_idle
         self.confirmed: list[str] = []
         self.feedback: list[str] = []
@@ -145,6 +147,10 @@ class Brain:
         self.task_from_partial = False
         self._done_summary: str | None = None
         self._last_dispatch_t: float | None = None
+        self._last_mutating_cmd: Command | None = None
+        self._verify_retries = 0
+        self._turn_window: str | None = None
+        self._turn_focus_changed = False
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
@@ -269,10 +275,37 @@ class Brain:
             self.print(f"  DENIED {cmd.raw}: {verdict.reason}")
             self._finish_timing(timing)
             return
+        # Stale-focus guard (live mode): if the focused window changed unexpectedly
+        # before typing (and this turn hasn't intentionally clicked/opened/pressed),
+        # refuse to type into the wrong window and let the planner re-observe.
+        if (
+            not self.cfg.dry_run
+            and cmd.verb == "type"
+            and self.active_window is not None
+            and self._turn_window is not None
+            and not self._turn_focus_changed
+        ):
+            cur_window = self._read_active_window()
+            if cur_window is not None and cur_window != self._turn_window:
+                timing.dispatched_t = self.clock.now()
+                timing.extra["error"] = "stale_focus"
+                msg = (
+                    f"Active window changed mid-turn ({self._turn_window!r} -> {cur_window!r}); "
+                    "skipped type to avoid typing into the wrong window. Re-check the screenshot."
+                )
+                self.confirmed.append(f"{cmd.as_written} (skipped: active window changed)")
+                self.feedback.append(msg)
+                self.print(f"  STALE FOCUS: {msg}")
+                self._log("stale_focus", expected=self._turn_window, actual=cur_window, command=cmd.raw)
+                self._finish_timing(timing)
+                return
         res = await self.executor.execute(cmd, frame)
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
         if cmd.verb in MUTATING:
             self._last_dispatch_t = timing.dispatched_t
+            self._last_mutating_cmd = cmd
+            if cmd.verb in {"click", "double", "open", "press", "drag"}:
+                self._turn_focus_changed = True
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
@@ -364,8 +397,17 @@ class Brain:
             ok = self.tasks.done(cmd.args["id"])
             self.feedback.append(f"task #{cmd.args['id']} {'done' if ok else 'not found'}")
 
+    def _read_active_window(self) -> str | None:
+        if self.active_window is None:
+            return None
+        try:
+            return self.active_window()
+        except Exception:
+            return None
+
     def _inspect(self, cmd: Command, frame: Frame) -> None:
-        """Crop the region from the newest frame for the next turn, plus AX info."""
+        """Crop the region from the newest frame for the next turn, with exact
+        coordinate mapping back to full-screenshot space, plus AX info."""
         from io import BytesIO
 
         from PIL import Image
@@ -373,17 +415,49 @@ class Brain:
         a = cmd.args
         try:
             img = Image.open(BytesIO(frame.jpeg))
-            box = (max(0, a["x"]), max(0, a["y"]), min(frame.width, a["x"] + a["w"]), min(frame.height, a["y"] + a["h"]))
+            x0 = max(0, min(frame.width, int(a["x"])))
+            y0 = max(0, min(frame.height, int(a["y"])))
+            x1 = max(0, min(frame.width, int(a["x"] + a["w"])))
+            y1 = max(0, min(frame.height, int(a["y"] + a["h"])))
+            if x1 <= x0 or y1 <= y0:
+                self.feedback.append(
+                    f"inspect failed: empty crop ({x0},{y0})-({x1},{y1}) in {frame.width}x{frame.height}"
+                )
+                return
+            box = (x0, y0, x1, y1)
+            crop_w, crop_h = x1 - x0, y1 - y0
             crop = img.crop(box)
-            scale = min(4.0, 640 / max(crop.width, crop.height, 1))
-            if scale > 1:
-                crop = crop.resize((int(crop.width * scale), int(crop.height * scale)))
+            scale = min(4.0, 1024 / max(crop_w, crop_h, 1))
+            if scale > 1.0:
+                out_w = max(1, round(crop_w * scale))
+                out_h = max(1, round(crop_h * scale))
+                crop = crop.resize((out_w, out_h), Image.Resampling.LANCZOS)
             buf = BytesIO()
-            crop.convert("RGB").save(buf, "JPEG", quality=80)
+            crop.convert("RGB").save(buf, "JPEG", quality=88)
+            sx = crop_w / max(1, crop.width)
+            sy = crop_h / max(1, crop.height)
             self.extra_images.append(
                 Frame(jpeg=buf.getvalue(), width=crop.width, height=crop.height, t=frame.t, label=f"inspect {box}")
             )
-            self.feedback.append(f"inspect {box}: zoomed image attached (second image)")
+            if self.space == NORM1000:
+                gx0 = round(x0 * 1000 / max(1, frame.width))
+                gy0 = round(y0 * 1000 / max(1, frame.height))
+                gx1 = round(x1 * 1000 / max(1, frame.width))
+                gy1 = round(y1 * 1000 / max(1, frame.height))
+                self.feedback.append(
+                    f"inspect crop attached (image 2): region ({gx0},{gy0})-({gx1},{gy1}) on 0-1000 grid "
+                    f"(resized to {crop.width}x{crop.height}). Crop pixels are NOT screen coordinates — "
+                    f"map back to the 0-1000 grid before clicking: "
+                    f"grid_x = {gx0} + crop_x * {(gx1 - gx0) / max(1, crop.width):.4f}, "
+                    f"grid_y = {gy0} + crop_y * {(gy1 - gy0) / max(1, crop.height):.4f}."
+                )
+            else:
+                self.feedback.append(
+                    f"inspect crop attached (image 2): region ({x0},{y0})-({x1},{y1}) of "
+                    f"{frame.width}x{frame.height} resized to {crop.width}x{crop.height}. "
+                    f"Crop pixels are NOT screen pixels — map back before clicking: "
+                    f"screen_x = {x0} + crop_x * {sx:.4f}, screen_y = {y0} + crop_y * {sy:.4f}."
+                )
         except Exception as exc:
             self.feedback.append(f"inspect failed: {exc}")
         if self.ax_chain and frame.display is not None:
@@ -416,6 +490,8 @@ class Brain:
             if t.app_response_t is not None and t.feedback_t is None and t.extra.get("app_frame_seq", 1 << 30) <= frame.seq:
                 t.feedback_t = request_t
         cursor_px = self._cursor_px(frame)
+        self._turn_window = self._read_active_window()
+        self._turn_focus_changed = False
         a = self.tasks.active()
         context = build_context(
             task=self.task,
@@ -429,6 +505,7 @@ class Brain:
             notes=self.tasks.notes(a.id if a else None),
             transcript=self.transcript,
             cursor_px=cursor_px,
+            active_window=self._turn_window,
             hints=self.hints,
             dry_run=self.cfg.dry_run,
             space=self.space,
@@ -605,10 +682,15 @@ class Brain:
             return False
         return rect[2] * rect[3] < self.cfg.replan_min_area * f.width * f.height
 
-    async def _settle(self) -> None:
-        """Wait (bounded) until the screen shows a reaction to our last action."""
+    async def _settle(self) -> bool:
+        """Wait (bounded) until the screen shows a reaction to our last action.
+
+        Returns True if a screen change was observed (or no live mutation ran).
+        """
         if not self.cfg.dry_run and self._last_dispatch_t is not None:
-            await self.ring.wait_change_after(self._last_dispatch_t, self.cfg.app_response_timeout_s)
+            changed = await self.ring.wait_change_after(self._last_dispatch_t, self.cfg.app_response_timeout_s)
+            return changed is not None
+        return True
 
     async def _early_done(self) -> float | None:
         """step_done about the whole task on the settled frame."""
@@ -625,19 +707,19 @@ class Brain:
         self.print(f"early step_done p={answers[0].probability:.2f} ({answers[0].latency_ms:.0f} ms)")
         return answers[0].probability
 
-    async def _verify_done(self, summary: str) -> float | None:
-        await self._settle()  # the done turn may have acted: judge the frame that shows it
+    async def _verify_done(self, summary: str) -> tuple[float | None, bool]:
+        changed = await self._settle()  # the done turn may have acted: judge the frame that shows it
         frame = self.ring.newest()
         if frame is None:
-            return None
+            return None, changed
         answers = await self._decide(
             [dq.step_done()], text=f"Task: {self.task}\nExpected effect: {summary}", images=[frame]
         )
         if not answers:
-            return None
+            return None, changed
         p = answers[0].probability
         self.print(f"step_done p={p:.2f} ({answers[0].backend}, {answers[0].latency_ms:.0f} ms)")
-        return p
+        return p, changed
 
     # -------------------------------------------------------------------- run
     async def run(self, task: str) -> RunResult:
@@ -714,8 +796,33 @@ class Brain:
                 break
             if self._done_summary is not None:
                 summary = self._done_summary
-                p = await self._verify_done(summary) if self.cfg.verify_done else None
+                p, changed = (await self._verify_done(summary)) if self.cfg.verify_done else (None, True)
                 result.verified_p = p
+                # When using the offline local decider (which cannot see the screen),
+                # give the planner one verification turn if a pointer click produced
+                # zero visual change before accepting `done`.
+                if (
+                    not self.cfg.dry_run
+                    and self._turn_mutated
+                    and not changed
+                    and self._last_mutating_cmd is not None
+                    and self._last_mutating_cmd.verb in {"click", "double", "drag"}
+                    and getattr(self.decider, "name", "") == "local"
+                    and self._verify_retries < 1
+                    and turn < self.cfg.max_turns
+                ):
+                    self._verify_retries += 1
+                    self.print(
+                        f"no screen change after {self._last_mutating_cmd.as_written}; asking planner to verify"
+                    )
+                    self.feedback.append(
+                        f"No screen change detected after {self._last_mutating_cmd.as_written} "
+                        f"({self.cfg.app_response_timeout_s:.1f}s). Verify on the new screenshot that "
+                        "the target was actually hit — if it missed, retry or use inspect X Y W H to zoom in; "
+                        "otherwise repeat done."
+                    )
+                    self._done_summary = None
+                    continue
                 if p is not None and p < self.cfg.done_threshold:
                     if not self.cfg.dry_run and turn < self.cfg.max_turns:
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
@@ -735,7 +842,13 @@ class Brain:
                 result.status, result.summary = "done", summary
                 break
             # Let the screen react before the next observation.
-            await self._settle()
+            changed = await self._settle()
+            if not self.cfg.dry_run and self._turn_mutated and not changed and self._last_mutating_cmd is not None:
+                self.feedback.append(
+                    f"No screen change detected after {self._last_mutating_cmd.as_written} "
+                    f"({self.cfg.app_response_timeout_s:.1f}s). The action may have missed — check the "
+                    "screenshot, use inspect X Y W H to zoom in, or try a keyboard shortcut."
+                )
         result.turns = turn
         # Clocks still waiting for a screen change are not worth waiting for.
         for w in self._watchers:

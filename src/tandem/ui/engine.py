@@ -11,7 +11,7 @@ from typing import Any
 from .qt import QObject, Signal
 
 from ..act import DryRunBackend, make_live_backend
-from ..act.ax import element_chain, query_actionable_elements
+from ..act.ax import active_window, element_chain, query_actionable_elements
 from ..act.executor import Executor
 from ..act.interrupt import UserInputMonitor
 from ..act.mapping import Mapping
@@ -387,6 +387,7 @@ class TandemEngine(QObject):
                 printer=printer,
                 cursor=cursor_position,
                 ax_chain=element_chain,
+                active_window=active_window,
                 user_idle=(self._monitor.idle_for if self._monitor else None),
                 config=BrainConfig(
                     max_turns=cfg.max_turns,

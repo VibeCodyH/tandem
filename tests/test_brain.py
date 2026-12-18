@@ -202,3 +202,65 @@ def test_done_with_low_step_done_keeps_going_in_live_mode():
     assert len(provider.calls) == 2
     assert "not done yet" in provider.calls[1]["messages"][1].content
     assert result.status == "unverified" and "no turns left" in result.error
+
+
+def test_inspect_attaches_crop_with_coordinate_mapping():
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (1280, 720), (30, 40, 50)).save(buf, format="JPEG")
+    scripts = ["inspect 100 50 200 100\n", 'done "found it"\n']
+    brain, provider, _, _ = make(scripts, max_turns=2)
+    brain.ring.push(Frame(buf.getvalue(), 1280, 720, brain.clock.now(), display=DISPLAY))
+    result = asyncio.run(brain.run("find small button"))
+    assert result.status == "done"
+    assert len(provider.calls) == 2
+    # Turn 2 gets the full screenshot + zoomed crop and explicit mapping instructions.
+    assert provider.calls[1]["images"] == 2
+    ctx2 = provider.calls[1]["messages"][1].content
+    assert "region (100,50)-(300,150)" in ctx2
+    assert "Crop pixels are NOT screen pixels" in ctx2
+    assert "screen_x = 100 + crop_x *" in ctx2
+
+
+def test_stale_focus_guard_blocks_type_when_active_window_changes():
+    windows = iter(["Brave — Search", "Terminal — bash"])
+    scripts = ['type "secret"\n', 'done "stopped"\n']
+    brain, provider, backend, _ = make(scripts, max_turns=2, app_response_timeout_s=0.05)
+    brain.cfg.dry_run = False
+    brain.active_window = lambda: next(windows, "Terminal — bash")
+    result = asyncio.run(brain.run("type into search"))
+    assert result.status == "done"
+    assert not any(e.kind == "unicode" for e in backend.posted)
+    assert "Active window: Brave — Search" in provider.calls[0]["messages"][1].content
+    assert "Active window changed mid-turn" in provider.calls[1]["messages"][1].content
+
+
+def test_stale_focus_guard_allows_type_after_click_in_same_turn():
+    windows = iter(["Brave — Search", "Brave — Address Bar"])
+    scripts = ['click 200 100\ntype "hello"\ndone "ok"\n']
+    brain, _, backend, _ = make(scripts, max_turns=2, app_response_timeout_s=0.05)
+    brain.cfg.dry_run = False
+    brain.active_window = lambda: next(windows, "Brave — Address Bar")
+    result = asyncio.run(brain.run("click and type"))
+    assert result.status == "done"
+    assert any(e.kind == "unicode" for e in backend.posted)
+
+
+def test_no_screen_change_gives_local_decider_one_verify_retry():
+    from tandem.decide.local import LocalDecider
+
+    scripts = ['click 200 200\ndone "clicked"\n', 'done "verified clicked"\n']
+    brain, provider, _, _ = make(
+        scripts,
+        decider=LocalDecider(),
+        max_turns=3,
+        app_response_timeout_s=0.05,
+        early_done_threshold=None,
+    )
+    brain.cfg.dry_run = False
+    result = asyncio.run(brain.run("click button"))
+    assert result.status == "done"
+    assert len(provider.calls) == 2
+    assert "No screen change detected after click 200 200" in provider.calls[1]["messages"][1].content
