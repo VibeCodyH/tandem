@@ -33,7 +33,7 @@ When you aren't using it, Tandem stays quietly tucked in your system tray. Hit *
 - **No hand gymnastics** — You shouldn't need two hands to hold down a push-to-talk combo while speaking. Tap `Alt + Space` once, talk normally, and Tandem knows when you finish speaking.
 - **Sees all your monitors at once** — Dual or triple screens? Tandem watches all of them together and clicks straight onto the right monitor without you having to drag your cursor over there first.
 - **Instant for everyday navigation** — Opening sites (`open X`, `open YouTube`, `google ...`), scrolling, clicking, copy/paste, and switching tabs or workspaces happen locally in milliseconds — no waiting on the cloud.
-- **Bring your own AI** — Works with OpenAI, Google Gemini, Claude, OpenRouter, Mistral, Ollama (fully local & private), or your signed-in ChatGPT Codex CLI. Tandem even pulls the models your account already has access to.
+- **Bring your own AI (cloud or 100% local)** — Works with OpenAI, Google Gemini, Claude, OpenRouter, Mistral, your signed-in ChatGPT Codex / Claude / Gemini CLIs, or fully local open-source models via Ollama, vLLM, LM Studio, or any OpenAI-compatible vision server — plus local Parakeet / Whisper speech-to-text. Tandem even pulls the models your account already has access to.
 - **You stay in charge** — Double-tap **`Esc`** anywhere on your computer to stop everything instantly. Touch your real mouse or keyboard and Tandem pauses. Risky actions (sending, deleting, buying) always ask you first.
 
 ---
@@ -41,7 +41,7 @@ When you aren't using it, Tandem stays quietly tucked in your system tray. Hit *
 ## Get started in a minute
 
 ```bash
-git clone https://github.com/yourname/tandem && cd tandem
+git clone https://github.com/VibeCodyH/tandem && cd tandem
 make install
 make link
 ```
@@ -74,6 +74,19 @@ Drop [packaging/hyprland/tandem.lua](packaging/hyprland/tandem.lua) into your Hy
 tandem run --dry-run --provider fake:demo --text "try a safe preview"
 tandem run --live --voice --provider openai:gpt-6.3-astra
 ```
+
+---
+
+## Contributing & Feedback
+
+Tandem is early and still needs real-world mileage across different Linux distros, Wayland compositors, X11 setups, mics, and local/cloud models — so bug reports, rough-edge notes, and PRs are very welcome!
+
+- **Found a bug or something that needs tweaking?** [Open an issue](https://github.com/VibeCodyH/tandem/issues/new/choose) and include your OS/compositor, model/STT setup, and the output of `tandem doctor` (plus any relevant lines from your `app.log` if applicable).
+- **Want to pitch in with code?** Fork the repo, make a branch, and run the test suite before opening a PR:
+  ```bash
+  make test
+  ```
+- Ideas for better local open-source vision model tuning (vLLM / Ollama / LM Studio), compositor rules beyond Hyprland, or macOS polish are especially appreciated.
 
 ---
 

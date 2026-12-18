@@ -27,7 +27,8 @@ hl.window_rule({
 })
 
 -- 3. Global bindings (one-handed friendly; Esc x2 anywhere also emergency-stops!)
-hl.bind("ALT + Space",           hl.dsp.exec_cmd("/home/cody/.local/bin/tandem summon"))      -- Always summon & start talking
-hl.bind("ALT + Escape",          hl.dsp.exec_cmd("/home/cody/.local/bin/tandem ctl stop"))    -- Stop & hide to tray from anywhere
-hl.bind("SUPER + ALT + F",       hl.dsp.exec_cmd("/home/cody/.local/bin/tandem ctl toggle"))  -- Show / hide hovering bar
-hl.bind("SUPER + ALT + Escape",  hl.dsp.exec_cmd("/home/cody/.local/bin/tandem ctl stop"))    -- Emergency stop & hide
+local tandem = (os.getenv("HOME") or "") .. "/.local/bin/tandem"
+hl.bind("ALT + Space",           hl.dsp.exec_cmd(tandem .. " summon"))      -- Always summon & start talking
+hl.bind("ALT + Escape",          hl.dsp.exec_cmd(tandem .. " ctl stop"))    -- Stop & hide to tray from anywhere
+hl.bind("SUPER + ALT + F",       hl.dsp.exec_cmd(tandem .. " ctl toggle"))  -- Show / hide hovering bar
+hl.bind("SUPER + ALT + Escape",  hl.dsp.exec_cmd(tandem .. " ctl stop"))    -- Emergency stop & hide

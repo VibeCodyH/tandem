@@ -45,6 +45,11 @@ dev = ["pytest>=8.0.0"]
 tandem = "tandem.cli:main"
 tandem-app = "tandem.ui.app:main"
 
+[project.urls]
+Homepage = "https://github.com/VibeCodyH/tandem"
+Repository = "https://github.com/VibeCodyH/tandem"
+Issues = "https://github.com/VibeCodyH/tandem/issues"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
