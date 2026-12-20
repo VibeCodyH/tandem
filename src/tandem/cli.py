@@ -55,6 +55,8 @@ def _vendor_has_key(cfg: Config, spec: str) -> bool:
         return True
     if vendor in {"openai", "openai-decisions", "decisions"}:
         return cfg.api_key("openai") is not None
+    if vendor in {"gemini", "gemini-decision", "gemini-decisions"}:
+        return cfg.api_key("gemini") is not None
     if vendor in {"jev", "typesafe"}:
         return cfg.api_key("typesafe") is not None
     if vendor == "structured":
@@ -449,6 +451,7 @@ async def _run_async(args, cfg: Config) -> int:
         config=BrainConfig(max_turns=cfg.max_turns, max_seconds=cfg.max_seconds, max_tokens=cfg.max_tokens,
                            frames_per_turn=cfg.frames_per_turn, app_response_timeout_s=cfg.app_response_timeout_s,
                            coordinate_space=cfg.coordinate_space,
+                           incognito_shield=cfg.incognito_shield,
                            dry_run=not live, show_events=not args.quiet),
     )
 

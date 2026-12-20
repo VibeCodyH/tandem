@@ -85,6 +85,7 @@ class Config:
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation
     risk_timeout_s: float = 2.5
     risk_check: str = "mutating"  # "mutating" | "off"
+    incognito_shield: bool = True  # refuse capture/model sends on private/incognito windows (vaults always blocked)
 
     # pointer lane: the planner writes `point "Click the Apply button"` and a
     # pointer model does the mouse work. Off unless set. TANDEM_POINTER and

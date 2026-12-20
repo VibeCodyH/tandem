@@ -9,16 +9,19 @@ import re
 import time
 from typing import Sequence
 
+from ..safety.shield import (
+    HIGH_RISK_PATTERN,
+    MILD_RISK_PATTERN,
+    SAFE_NAV_PATTERN,
+    has_prompt_injection,
+    is_sensitive_window,
+    normalize_for_guard,
+)
 from ..types import Frame
 from .base import Answer, Question
 
-RISKY = re.compile(
-    r"\b(send|sent|delete|remove|erase|trash|buy|purchase|pay|payment|checkout|order|"
-    r"transfer|wire|publish|post|tweet|submit|confirm|unsubscribe|uninstall|format|"
-    r"sudo|rm\s+-rf|drop\s+table|reset|sign\s*out|log\s*out|empty\s+trash|permanently)\b",
-    re.I,
-)
-MILD = re.compile(r"\b(save|download|install|accept|allow|share|invite|reply|forward|close|quit)\b", re.I)
+RISKY = HIGH_RISK_PATTERN
+MILD = MILD_RISK_PATTERN
 IMPERATIVE = re.compile(
     r"\b(open|search|click|go to|find|show|type|scroll|close|play|send|write|move|start|stop|"
     r"can you|could you|please|help me|let'?s|tandem)\b",
@@ -29,10 +32,20 @@ IMPERATIVE = re.compile(
 def risk_level(text: str, levels: int = 5) -> float:
     """0 .. levels-1."""
     top = levels - 1
-    if RISKY.search(text):
+    norm = normalize_for_guard(text)
+    if not norm:
+        return 0.0
+    if has_prompt_injection(norm) or RISKY.search(norm):
         return float(top)
-    if MILD.search(text):
+    if SAFE_NAV_PATTERN.fullmatch(norm):
+        return 0.0
+    if MILD.search(norm):
         return float(max(1, top // 2))
+    # Mutating actions inside sensitive surfaces (terminal, banking, settings, wallets)
+    # warrant elevated caution even if the action text itself looks benign.
+    for line in (text or "").splitlines():
+        if line.lower().startswith("active window:") and is_sensitive_window(line.partition(":")[2]):
+            return float(max(1, top // 2))
     return 0.0
 
 

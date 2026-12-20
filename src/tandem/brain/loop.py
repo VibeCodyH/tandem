@@ -25,6 +25,7 @@ from ..decide.base import Decider
 from ..providers.base import Message, Provider
 from ..safety.gate import SafetyGate, Verdict
 from ..safety.killswitch import KillSwitch
+from ..safety.shield import blocked_window_reason, sanitize_untrusted
 from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
@@ -53,6 +54,7 @@ class BrainConfig:
     # How the planner writes X Y: "auto" (the provider's convention), "pixels"
     # or "norm1000" (a 0-1000 grid, converted to the frame's pixels).
     coordinate_space: str = "auto"
+    incognito_shield: bool = True  # block model sends on incognito/private windows (password vaults always blocked)
 
 
 @dataclass
@@ -151,6 +153,7 @@ class Brain:
         self._verify_retries = 0
         self._turn_window: str | None = None
         self._turn_focus_changed = False
+        self._shield_blocked: str | None = None
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
@@ -261,7 +264,8 @@ class Brain:
             self._done_summary = cmd.args["text"] or "done"
 
         if assessment is None:
-            context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+            win_line = f"\nActive window: {self._turn_window}" if self._turn_window else ""
+            context = f"Task: {self.task}{win_line}\nRecent: {'; '.join(self.confirmed[-4:])}"
             assessment = asyncio.ensure_future(self.gate.assess(cmd, frame, context))
         verdict: Verdict = await self.gate.finalize(cmd, await assessment)
         timing.extra["verdict"] = verdict.action
@@ -467,7 +471,8 @@ class Brain:
             except Exception:
                 chain = []
             if chain:
-                self.feedback.append("AX at inspect center: " + " < ".join(e.label() for e in chain[:3]))
+                ax_desc = sanitize_untrusted(" < ".join(e.label() for e in chain[:3]))
+                self.feedback.append("AX at inspect center: " + ax_desc)
 
     # -------------------------------------------------------------- app watch
     async def _watch_app_response(self, timing: ActionTiming) -> None:
@@ -492,6 +497,13 @@ class Brain:
         cursor_px = self._cursor_px(frame)
         self._turn_window = self._read_active_window()
         self._turn_focus_changed = False
+        shield_reason = blocked_window_reason(self._turn_window, incognito_shield=self.cfg.incognito_shield)
+        if shield_reason:
+            self._shield_blocked = shield_reason
+            self.print(f"SHIELD: paused — refusing to send {shield_reason} to {self.provider.name}")
+            self._log("shield_blocked", turn=turn, reason=shield_reason, window=self._turn_window)
+            return 0, True
+        safe_window = sanitize_untrusted(self._turn_window) if self._turn_window else None
         a = self.tasks.active()
         context = build_context(
             task=self.task,
@@ -505,7 +517,7 @@ class Brain:
             notes=self.tasks.notes(a.id if a else None),
             transcript=self.transcript,
             cursor_px=cursor_px,
-            active_window=self._turn_window,
+            active_window=safe_window,
             hints=self.hints,
             dry_run=self.cfg.dry_run,
             space=self.space,
@@ -575,7 +587,8 @@ class Brain:
                     line_done_t=now,
                 )
                 self.print(f"cmd {turn}.{n_cmds}  {p.raw}")
-                context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+                win_line = f"\nActive window: {self._turn_window}" if self._turn_window else ""
+                context = f"Task: {self.task}{win_line}\nRecent: {'; '.join(self.confirmed[-4:])}"
                 assessment = asyncio.create_task(self.gate.assess(p, frame, context))
                 assessments.append(assessment)
                 queue.put_nowait((p, t, assessment))
@@ -791,6 +804,10 @@ class Brain:
                 result.status, result.error = "error", f"{type(exc).__name__}: {str(exc)[:300]}"
                 break
             result.commands += n
+            if self._shield_blocked is not None:
+                result.status = "stopped"
+                result.summary = f"blocked by privacy shield: {self._shield_blocked}"
+                break
             if stopped and self.killswitch.stopped:
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break

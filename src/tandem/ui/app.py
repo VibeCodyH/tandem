@@ -76,6 +76,7 @@ STT_PRESETS = [
 
 DECIDER_PRESETS = [
     "local",
+    "gemini-decision:gemini-decision-2",
     "openai:gpt-6-luna",
     "structured:openai:gpt-6-luna",
     "structured:gemini:gemini-4-neon-fast",
@@ -591,6 +592,10 @@ class SettingsDialog(QDialog):
         self.overlay_chk.setChecked(bool(self.prefs.get("show_overlay", False)))
         form.addRow(self.overlay_chk)
 
+        self.shield_chk = QCheckBox("Incognito & vault shield (skip private browsers & password managers)")
+        self.shield_chk.setChecked(bool(self.prefs.get("incognito_shield", True)))
+        form.addRow(self.shield_chk)
+
         tabs.addTab(t_models, "Models & Voice")
 
         t_keys = QWidget()
@@ -665,6 +670,7 @@ class SettingsDialog(QDialog):
         d_val = self.display_cb.currentData()
         self.prefs["display"] = int(d_val) if d_val is not None else -1
         self.prefs["show_overlay"] = self.overlay_chk.isChecked()
+        self.prefs["incognito_shield"] = self.shield_chk.isChecked()
         self.prefs["auto_hide_tray"] = self.auto_tray_chk.isChecked()
         self.prefs["continuous_voice"] = self.continuous_chk.isChecked()
         self.prefs["local_commands"] = self.local_chk.isChecked()

@@ -396,6 +396,7 @@ class TandemEngine(QObject):
                     frames_per_turn=cfg.frames_per_turn,
                     app_response_timeout_s=cfg.app_response_timeout_s,
                     coordinate_space=cfg.coordinate_space,
+                    incognito_shield=bool(self.prefs.get("incognito_shield", cfg.incognito_shield)),
                     dry_run=dry_run,
                     show_events=False,
                 ),
