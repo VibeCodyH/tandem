@@ -1,6 +1,7 @@
 import asyncio
 
-from PIL import Image
+from PIL import Image, ImageDraw
+import pytest
 
 from tandem.capture.gate import ChangeGate, downscale, encode_jpeg, fit_size
 from tandem.capture.ring import FrameRing
@@ -110,6 +111,30 @@ def test_change_gate():
     keep, changed, score = g.check(white, 0.4)
     assert keep and changed and score > 200
     assert g.check(white, 1.5)[:2] == (True, False)  # heartbeat
+
+
+def _page(draw=lambda d: None, size=(2560, 1440)):
+    img = Image.new("RGB", size, (245, 245, 245))
+    d = ImageDraw.Draw(img)
+    for y in range(80, size[1], 28):
+        d.text((60, y), "The quick brown fox jumps over the lazy dog " * 8, fill=(30, 30, 30))
+    draw(d)
+    return downscale(img, 1280)
+
+
+@pytest.mark.parametrize("what, draw, seen", [
+    ("a ticked checkbox", lambda d: d.rectangle((900, 500, 918, 518), fill=(30, 100, 220)), True),
+    ("a focus ring", lambda d: d.rectangle((900, 500, 1200, 536), outline=(30, 100, 220), width=2), True),
+    ("an open menu", lambda d: d.rectangle((900, 500, 1120, 800), fill="white", outline=(120, 120, 120)), True),
+    ("a blinking caret", lambda d: d.rectangle((900, 500, 901, 522), fill="black"), False),
+    ("nothing", lambda d: None, False),
+])
+def test_the_gate_sees_what_a_click_does_to_one_control(what, draw, seen):
+    g = ChangeGate()
+    g.check(_page(), 0.0)
+    keep, changed, _ = g.check(_page(draw), 0.25)
+    assert (keep, changed) == (seen, seen), what
+    assert not g.big, "only the control changed, not the page"
 
 
 def test_ring_wait_for_change():

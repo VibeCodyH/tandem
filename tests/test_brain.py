@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 from tandem.act.executor import Executor
 from tandem.act.quartz import DryRunBackend
 from tandem.brain import Brain, BrainConfig, timing_table
@@ -180,6 +182,33 @@ def test_small_changes_never_trigger_needs_replan():
     assert not brain._small_change(f)
 
 
+def test_settle_waits_for_what_the_button_opens():
+    """The button lights up first (small), its page comes a moment later."""
+
+    async def go(page_at):
+        brain, *_ = make(['done "x"\n'], app_response_timeout_s=1.5)
+        brain.cfg.dry_run = False
+        brain._last_dispatch_t = brain.clock.now()
+
+        async def screen():
+            await asyncio.sleep(0.05)
+            brain.ring.push(Frame(b"", 1280, 831, brain.clock.now(), changed=True, meta={"small": True}))
+            if page_at:
+                await asyncio.sleep(page_at)
+                brain.ring.push(Frame(b"", 1280, 831, brain.clock.now(), changed=True, meta={"small": False}))
+
+        task = asyncio.create_task(screen())
+        start = brain.clock.now()
+        assert await brain._settle()
+        took = brain.clock.now() - start
+        await task
+        return brain.ring.newest().meta["small"], took
+
+    assert asyncio.run(go(0.25))[0] is False, "it looked before the page was there"
+    small, took = asyncio.run(go(None))
+    assert small and took < 0.8, "a checkbox must not cost the full timeout"
+
+
 def test_a_new_window_is_never_a_small_change():
     brain, *_ = make(["done \"x\"\n"])
     base = Frame(b"", 1000, 500, 0.0)
@@ -264,3 +293,55 @@ def test_no_screen_change_gives_local_decider_one_verify_retry():
     assert result.status == "done"
     assert len(provider.calls) == 2
     assert "No screen change detected after click 200 200" in provider.calls[1]["messages"][1].content
+
+
+# ------------------------------------------------- the same thing over and over
+def live(script):
+    """Run it with a clock ticking somewhere on the screen, which looks like a reaction to every action."""
+    brain, provider, _, _ = make(script, decider=FakeDecider({"risk": 0, "step_done": 0.1}), max_turns=6, replan_check=False)
+    brain.cfg.dry_run, brain.gate.live = False, True
+
+    async def go():
+        async def tick():
+            while True:
+                await asyncio.sleep(0.02)
+                brain.ring.push(Frame(b"\xff\xd8jpeg", 1280, 831, brain.clock.now(), display=DISPLAY))
+
+        clock = asyncio.create_task(tick())
+        await brain.run("t")
+        clock.cancel()
+
+    asyncio.run(go())
+    return [c["messages"][1].content for c in provider.calls]
+
+
+def test_a_repeated_click_is_pointed_out_even_when_something_else_moved():
+    seen = live(["click 234 288\n", "click 236 287\n", "click 234 288\n", 'done "x"\n'])
+    assert "turns in a row" not in seen[1]
+    assert "2 turns in a row: click 236 287" in seen[2] and "3 turns in a row" in seen[3]
+    assert "No screen change" not in "".join(seen)
+
+
+@pytest.mark.parametrize("script", [
+    ["click 100 100\n", "click 300 100\n", "click 100 100\n"],
+    ['click 9 9\ntype "one"\n', 'click 9 9\ntype "two"\n'],
+    ["click 9 9\n", "click 9 9 right\n"],
+    ["click 9 9\n", "click 9 9\npress return\n"],
+], ids=["other places", "other text", "other button", "one more step"])
+def test_different_actions_are_not_called_a_repeat(script):
+    assert "turns in a row" not in "".join(live(script + ['done "x"\n']))
+
+
+def test_an_app_that_does_not_open_is_reported_and_the_task_goes_on():
+    """Haiku once answered `open "Coletta"`, the name of a mail's sender. The
+    task ended on the spot with "provider error"."""
+    from tandem.act.linux import LinuxBackend
+
+    script = ['open "no such app Coletta"\ntype "secret"\n', 'click 5 5\ndone "ok"\n']
+    brain, provider, backend, _ = make(script, dry_run=False, app_response_timeout_s=0.02)
+    record = backend.post
+    backend.post = lambda e: LinuxBackend.post(backend, e) if e.kind == "open" else record(e)
+    result = asyncio.run(brain.run("find the mail from Coletta"))
+    assert result.status == "done"
+    assert "could not find app or URL" in provider.calls[1]["messages"][1].content
+    assert "unicode" not in [e.kind for e in backend.posted], "typed into whatever had the focus"
