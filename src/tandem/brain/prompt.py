@@ -211,5 +211,8 @@ def build_context(
             "original screen. Assume every confirmed command worked. Do NOT repeat confirmed commands: "
             "continue with the next steps of the task, and write done \"summary\" once all steps are emitted."
         )
-    lines.append(f"Turn {turn} of {max_turns}." + ("" if tools else " Reply with command lines only."))
+    if not tools:
+        lines.append(f"Turn {turn} of {max_turns}. Reply with command lines only.")
+    elif max_turns - turn < 3:  # said every turn, Holo-3.1-4B took it for a list of tasks to tick off
+        lines.append(f"{max_turns - turn + 1} turns left.")
     return "\n".join(lines)

@@ -114,12 +114,17 @@ class CommandSink(Protocol):
 MAX_COMMANDS = 25  # in one reply; the prompt asks for 6
 # After one of these is refused, what follows would act on the wrong thing.
 LEADS = re.compile(r"(?:click|double|drag|type|press|open|\w+click)\b", re.I)
-EARLIER_SCREENS = 2  # how many earlier screenshots a tool-call model sees again
-EARLIER_TURNS = 20  # and how many earlier turns, besides the first one
+EARLIER_SCREENS = 2  # at most this many earlier screenshots a tool-call model sees again
+EARLIER_TURNS = 20  # and this many earlier turns, besides the first one
 SAME_AGAIN = 3  # the same text typed in this many turns: say so
 STUCK_AFTER = 4  # turns in a row that acted without the screen reacting
 SAME_SPOT = 0.01  # of the picture's width: closer than this is the same point
 SETTLE_S = 0.4  # no further change for this long: the screen has finished reacting
+
+
+def _left_out(n: int, keep: int, step: int) -> int:
+    """How many of the n oldest to leave out: at most `keep` stay, and the number moves in steps."""
+    return max(0, -(-(n - keep) // step)) * step
 
 
 class Brain:
@@ -676,11 +681,14 @@ class Brain:
             for p in parsed:
                 if isinstance(p, Rejected):
                     self.print(f"rejected: {p.raw!r} ({p.reason})")
-                    self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
+                    sentence = self.tools and not getattr(self.provider, "last_calls", None)
+                    if not sentence:  # not a call; a small model that reads it again copies it
+                        self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     if LEADS.match(p.raw) and not refused:
                         refused = True
-                        self.feedback.append("nothing after that line ran")
+                        if not sentence:
+                            self.feedback.append("nothing after that line ran")
                     continue
                 if refused and p.verb in MUTATING | {"move", "done", "point"}:
                     n_cmds += 1
@@ -779,21 +787,23 @@ class Brain:
     def _remember_turn(self, turn: int, asked: Message, results: list[str]) -> None:
         """Computer-use models learned on a running conversation: screenshot,
         their own call, its result, the next screenshot. Shown only a summary
-        of what they did, they do it again."""
+        of what they did, they do it again. A turn without a call is left out:
+        small models that read such an answer of theirs copy it to the end."""
         calls = tuple({**c, "id": f"call_{turn}_{i}"} for i, c in enumerate(getattr(self.provider, "last_calls", None) or []))
-        said = getattr(self.provider, "last_said", "")
-        if not calls and not said:
+        if not calls:
             return
         answers = results if len(results) == len(calls) else ["; ".join(results) or "nothing was done"] * len(calls)
-        self._talk.append([asked, Message("assistant", said, calls=calls),
+        self._talk.append([asked, Message("assistant", getattr(self.provider, "last_said", ""), calls=calls),
                            *(Message("tool", r, call_id=c["id"]) for c, r in zip(calls, answers))])
 
     def _talk_so_far(self) -> list[Message]:
         """The first turn, which has the task, and the latest ones; pictures only for the last few."""
-        turns = self._talk[:1] + self._talk[1:][-EARLIER_TURNS:]
-        blind = len(turns) - EARLIER_SCREENS
+        # A local server reads everything after a change again, so what is old
+        # goes a few at a time and not one every turn.
+        blind = _left_out(len(self._talk), EARLIER_SCREENS, 2)
+        gone = _left_out(len(self._talk) - 1, EARLIER_TURNS, 10)
         return [replace(m, content="[old screenshot left out]\n" + m.content, images=()) if m.images and i < blind else m
-                for i, turn in enumerate(turns) for m in turn]
+                for i, turn in enumerate(self._talk) if i == 0 or i > gone for m in turn]
 
     def _notice_repeats(self, typed: set[str]) -> None:
         for text in typed:

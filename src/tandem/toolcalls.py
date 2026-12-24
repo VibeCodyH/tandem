@@ -8,6 +8,7 @@ safety gate and the logs are the same for every model.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Iterator
 
 from .types import ToolSpec
@@ -80,6 +81,9 @@ def as_line(name: str, args: dict[str, Any]) -> str | None:
     number = word("control").lstrip("#")
     if number == word("x") and word("y"):
         number = ""  # Holo4 fills in x twice when it means a point
+    if not number and not word("x"):
+        named = re.match(r"#?(\d{1,3})$|#(\d{1,3})\b", word("element"))  # NorthCUA puts the number there
+        number = named[1] or named[2] if named else ""
     on = f"#{number}" if number and number != "0" else ""
     if name == "click":
         line = f"click {on or _point(word('x'), word('y'))} {word('button', 'left')}"

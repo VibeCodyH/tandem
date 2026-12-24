@@ -63,6 +63,17 @@ def test_what_llama_server_really_sends(mock):
     assert lines_of(second, mock) == ["click 243 575 left\n"]
 
 
+@pytest.mark.parametrize("args,line", [
+    ({"element": "19"}, "click #19 left"),  # NorthCUA-Nano, 67 times in four rounds
+    ({"element": '#17 button "Submit"'}, "click #17 left"),
+    ({"element": "15", "control": 15, "x": 203, "y": 361}, "click #15 left"),
+    ({"element": "19", "x": 203, "y": 361}, "click 203 361 left"),
+    ({"element": "3 stars"}, "click 0 left"), ({"element": "2024"}, "click 0 left"),
+])
+def test_a_control_named_in_the_description(args, line):
+    assert as_line("click", args) == line
+
+
 def test_a_point_with_its_x_in_the_control_field_too_is_a_point():
     """What Holo4-35B sent for a star that no list has, 16 turns in a row."""
     assert as_line("click", {"control": 225, "x": 225, "y": 578}) == "click 225 578 left"
@@ -219,12 +230,23 @@ def test_later_turns_are_a_conversation_the_api_accepts(mock):
 
 
 def test_a_long_task_keeps_its_beginning_and_stays_short(mock):
-    _, bodies, _ = run(mock, clicks(40), max_turns=30)
+    _, bodies, _ = run(mock, clicks(40), max_turns=35)
     last = bodies[-1]["messages"]
-    assert len(bodies) == 30 and sum(m["role"] == "user" for m in last) == 22
+    turns = [sum(m["role"] == "user" for m in b["messages"]) for b in bodies]
+    assert turns[:22] == list(range(1, 23)) and turns[22:33] == [13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 13]
     assert "Task: t" in words(last[1])
-    assert json.loads(last[-4]["tool_calls"][0]["function"]["arguments"])["x"] == 100 + 9 * 28, "the turn before this one"
-    assert sum(pictures(m) for m in last if m["role"] == "user") == 3
+    assert json.loads(last[-4]["tool_calls"][0]["function"]["arguments"])["x"] == 100 + 9 * 33, "the turn before this one"
+    shown = [sum(pictures(m) for m in b["messages"] if m["role"] == "user") for b in bodies]
+    assert shown[:7] == [1, 2, 3, 2, 3, 2, 3] and max(shown) == 3 and min(shown[1:]) == 2
+
+
+def test_most_turns_only_add_to_what_a_local_server_already_read(mock):
+    """Its cache works up to the first difference. The newest message always
+    differs, because its list of controls is not repeated."""
+    _, bodies, _ = run(mock, clicks(12), max_turns=12)
+    sent = [b["messages"] for b in bodies]
+    kept = [all(a == b for a, b in zip(old[:-1], new)) for old, new in zip(sent, sent[1:])]
+    assert kept == [True, True, False] + [True, False] * 4
 
 
 def test_a_task_that_changes_on_the_way_is_said_again(mock):
@@ -261,6 +283,21 @@ def test_what_the_model_noted_stays_when_its_screenshot_goes(mock):
     _, bodies, _ = run(mock, [first + clicks(1)[0]] + clicks(4)[1:], max_turns=4)
     said = [m["content"] for m in bodies[-1]["messages"] if m["role"] == "assistant"]
     assert said == ["The code is 4711.", "", ""]
+
+
+def test_an_answer_without_a_call_is_not_shown_to_the_model_again(mock):
+    """Holo-3.1-4B wrote "Task 1/16 Complete" once, read it, and wrote it 15 times more."""
+    words_only = [{"choices": [{"delta": {"content": "Task 1/16 Complete"}}]}]
+    _, bodies, _ = run(mock, [words_only] + clicks(3), max_turns=3)
+    assert [m["role"] for m in bodies[1]["messages"]] == ["system", "user"]
+    assert "Task: t" in words(bodies[1]["messages"][1]) and "no usable tool call" in words(bodies[1]["messages"][1])
+    assert "1/16" not in json.dumps(bodies[1:])
+
+
+def test_nothing_runs_after_a_sentence_that_was_refused(mock):
+    both = [{"choices": [{"delta": {"content": "Drag the smaller box into the larger one.\npress return\nclick 5 5\n"}}]}]
+    _, bodies, downs = run(mock, [both, DONE], max_turns=2)
+    assert downs == [] and "Drag" not in words(bodies[1]["messages"][-1])
 
 
 def test_broken_json_is_not_sent_back(mock):
