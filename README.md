@@ -61,7 +61,7 @@ A few choices that matter if your hands or voice do not always cooperate:
 
 Everything else goes to the AI model you pick: *"find the cheapest flight on this page and open it"*. It works with OpenAI, Google Gemini, Claude, OpenRouter, Mistral, your signed-in ChatGPT Codex, Claude or Gemini CLI, or local models through Ollama, vLLM, LM Studio or any OpenAI-compatible vision server.
 
-Some small local models only aim well when they answer with tool calls. Tandem does that by itself for Qwen3.5 and NorthCUA. For another one, put `tool_calls = "on"` in `~/.config/tandem/config.toml`.
+Some small local models only aim well when they answer with tool calls. Tandem does that by itself for Holo 3 and 4, NorthCUA and Qwen3.5. For another one, put `tool_calls = "on"` in `~/.config/tandem/config.toml`.
 
 On Linux the model gets a screenshot and a numbered list of the buttons, links and fields in the window you are using. It answers with *click #7*, and Tandem looks up number 7 again right before clicking. If that button moved, the click follows it. If it is gone, nothing is clicked and nothing after it is typed. The list holds names, which boxes are ticked and which field has the keyboard, never what is written in a field, and it is not sent for password managers or private browser windows. A task gets 30 looks at the screen or 10 minutes, and Tandem tells you when it is stuck.
 

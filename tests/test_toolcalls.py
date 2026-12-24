@@ -176,7 +176,8 @@ def test_nothing_runs_after_a_call_that_was_refused(mock, first):
 
 
 @pytest.mark.parametrize("model,setting,used", [
-    ("NorthCUA-Nano-Q6_K", "auto", True), ("qwen/qwen3.5-9b", "auto", True), ("qwen3.5-4b", "off", False),
+    ("NorthCUA-Nano-Q6_K", "auto", True), ("Hcompany/Holo4-35B-A3B-GGUF:Q4_K_M", "auto", True), ("holo-3.1-4b", "auto", True),
+    ("hologram-7b", "auto", False), ("qwen/qwen3.5-9b", "auto", True), ("qwen3.5-4b", "off", False),
     ("llava", "auto", False), ("llava", "on", True), ("holo2-4b", "auto", False),
 ])
 def test_which_models_are_offered_tools(mock, model, setting, used):
