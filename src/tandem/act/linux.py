@@ -17,8 +17,10 @@ import os
 import shutil
 import subprocess
 import time
+from typing import Iterator
 
 from .events import OSEvent
+from .x11_keys import spare_keys
 
 VIRTUAL_DEVICE_NAME = "tandem-virtual-input"
 
@@ -93,6 +95,9 @@ _XDO_KEYS: dict[str, str] = {
     **{f"f{i}": f"F{i}" for i in range(1, 13)},
 }
 
+_WTYPE_MODS = {"shift": "shift", "rightshift": "shift", "control": "ctrl", "rightcontrol": "ctrl",
+               "option": "alt", "rightoption": "alt", "cmd": "logo", "rightcmd": "logo"}
+
 
 def linux_keycode(key: str) -> int:
     """Resolve a canonical Tandem key name to its Linux evdev keycode."""
@@ -105,13 +110,54 @@ def linux_keycode(key: str) -> int:
     return int(getattr(ecodes, ename))
 
 
+# Letters, digits and signs on a real keyboard. Between them are Escape,
+# Backspace, Tab, Enter, Ctrl and Shift, and after them the F keys.
+WRITING_KEYS = {*range(2, 14), *range(16, 28), *range(30, 42), *range(43, 54)}
+
+
+def wtype_runs(text: str) -> Iterator[tuple[str, list[str]]]:
+    """`text` as wtype runs: what each types, and its arguments.
+
+    wtype numbers its keys in the order characters first appear. For all but
+    plain letters and digits, Chromium goes by that number: key 1 is Escape, key
+    14 a Backspace, which also eats the letter before it, and a page can take
+    key 28 for Enter. So those only go on keys that write something. Letting go
+    of a key nobody pressed does nothing except use up a number.
+    """
+    dashes = text[: len(text) - len(text.lstrip("-"))]
+    if dashes:  # it would read them as an option
+        yield dashes, ["-p", "F13", "--", dashes]
+        text = text[len(dashes):]
+    args, seen, used, spare, start, piece = [], set(), 0, 13, 0, 0
+    for i, ch in enumerate(text):
+        if ch in seen:
+            continue
+        if not (ch.isascii() and ch.isalnum()):
+            key = next((k for k in range(used + 1, 54) if k in WRITING_KEYS), None)
+            if key is None:  # all used: go on with a new keyboard
+                yield text[start:i], [*args, text[piece:i]]
+                args, seen, used, spare, start, piece, key = [], set(), 0, 13, i, i, 2
+            if key > used + 1:
+                args += [text[piece:i]] if i > piece else []
+                for _ in range(key - used - 1):
+                    args += ["-p", f"F{spare}"]
+                    spare += 1
+                piece, used = i, key - 1
+        seen.add(ch)
+        used += 1
+    if text:
+        yield text[start:], [*args, text[piece:]]
+
+
 class LinuxBackend:
     """Live Linux input injection backend."""
 
     name = "linux"
+    slow = True  # most events start a program
 
     def __init__(self, *, use_uinput: bool = True, init_delay_s: float = 0.15) -> None:
         self.is_hyprland = bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"))
+        self.is_sway = bool(os.environ.get("SWAYSOCK") and shutil.which("swaymsg"))
         self.is_wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
         self.has_wtype = bool(shutil.which("wtype"))
         self.has_xdotool = bool(shutil.which("xdotool"))
@@ -182,13 +228,21 @@ class LinuxBackend:
                 return True
         return False
 
+    @staticmethod
+    def _sway_cursor(*what: str) -> bool:
+        proc = subprocess.run(["swaymsg", "--", "seat", "-", "cursor", *what], capture_output=True, timeout=2.0, check=False)
+        return proc.returncode == 0
+
     def _move_cursor(self, x: float, y: float) -> None:
         ix, iy = int(round(x)), int(round(y))
         if self.is_hyprland:
             if self._hypr_move(ix, iy):
                 return
+        if self.is_sway and self._sway_cursor("set", str(ix), str(iy)):
+            return
         if not self.is_wayland and self.has_xdotool:
-            subprocess.run(["xdotool", "mousemove", "--sync", str(ix), str(iy)], check=False, timeout=2.0)
+            # No --sync: it waits for the pointer to move, forever if it is already there.
+            subprocess.run(["xdotool", "mousemove", str(ix), str(iy)], check=False, timeout=2.0)
             return
         if self.has_ydotool:
             subprocess.run(["ydotool", "mousemove", "--absolute", "-x", str(ix), "-y", str(iy)], check=False, timeout=2.0)
@@ -205,6 +259,10 @@ class LinuxBackend:
             ec = self._ecodes
             self._ui.write(ec.EV_KEY, self._button_code(button), 1 if down else 0)
             self._ui.syn()
+        elif self.is_sway:
+            btn = {"left": "button1", "middle": "button2", "right": "button3"}[button]
+            if not self._sway_cursor("press" if down else "release", btn):
+                raise RuntimeError("Sway refused the mouse click")
         elif self.has_ydotool:
             # ydotool click hex flags: 0x40=down, 0x80=up; 0=left, 1=right, 2=middle
             btn_idx = {"left": 0, "right": 1, "middle": 2}[button]
@@ -213,8 +271,9 @@ class LinuxBackend:
         elif not self.is_wayland and self.has_xdotool:
             btn = {"left": "1", "middle": "2", "right": "3"}[button]
             subprocess.run(["xdotool", "mousedown" if down else "mouseup", btn], check=False, timeout=2.0)
-        elif self.has_wlrctl and down:
-            subprocess.run(["wlrctl", "pointer", "click", button], check=False, timeout=2.0)
+        elif self.has_wlrctl:
+            if down:  # wlrctl can only do a whole click, so the release is already done
+                subprocess.run(["wlrctl", "pointer", "click", button], check=False, timeout=2.0)
         else:
             raise RuntimeError("no mouse button backend available (grant /dev/uinput access or install ydotool)")
         if down:
@@ -244,13 +303,17 @@ class LinuxBackend:
                     if steps > 1:
                         time.sleep(0.008)
             return
-        if self.has_wlrctl:
-            subprocess.run(["wlrctl", "pointer", "scroll", str(-dy), str(-dx)], check=False, timeout=2.0)
-            return
         if not self.is_wayland and self.has_xdotool:
             if dy:
                 btn = "4" if dy > 0 else "5"
                 subprocess.run(["xdotool", "click", "--repeat", str(abs(dy)), "--delay", "10", btn], check=False, timeout=2.0)
+            if dx:
+                btn = "6" if dx > 0 else "7"
+                subprocess.run(["xdotool", "click", "--repeat", str(abs(dx)), "--delay", "10", btn], check=False, timeout=2.0)
+            return
+        if self.has_wlrctl:
+            # 15 is one notch of a wheel.
+            subprocess.run(["wlrctl", "pointer", "scroll", str(-15 * dy), str(-15 * dx)], check=False, timeout=2.0)
             return
         raise RuntimeError("no scroll backend available (grant /dev/uinput access or install wlrctl/xdotool)")
 
@@ -266,8 +329,17 @@ class LinuxBackend:
         elif self.has_ydotool:
             code = linux_keycode(key)
             subprocess.run(["ydotool", "key", f"{code}:{1 if down else 0}"], check=False, timeout=2.0)
+        elif self.is_wayland and self.has_wtype:
+            # wtype lets go of everything when it exits, so a combo is sent whole
+            # when its last key goes down. Its keyboard is new each time: without
+            # the wait, Qt and Chromium miss the key every time. GTK3 apps still
+            # ignore Backspace from it, which is why uinput is tried first.
+            if down and key not in _WTYPE_MODS:
+                mods = sorted({_WTYPE_MODS[k] for k in self.keys_down if k in _WTYPE_MODS})
+                subprocess.run(["wtype", "-s", "60", *(a for m in mods for a in ("-M", m)), "-k", _XDO_KEYS.get(key, key)],
+                               capture_output=True, timeout=2.0, check=False)
         else:
-            raise RuntimeError("no keyboard backend available (grant /dev/uinput access or install ydotool)")
+            raise RuntimeError("no keyboard backend available (install wtype or grant /dev/uinput access)")
         if down:
             self.keys_down.add(key)
         else:
@@ -314,15 +386,19 @@ class LinuxBackend:
             parts = text.split("\n")
             for idx, part in enumerate(parts):
                 if part:
-                    proc = subprocess.run(["wtype", "-"], input=part.encode("utf-8"), capture_output=True, timeout=4.0, check=False)
-                    if proc.returncode != 0 and self._ui is not None:
-                        self._type_uinput(part)
+                    for run, args in wtype_runs(part):
+                        # Without the wait, a busy machine loses the first letter now and then.
+                        proc = subprocess.run(["wtype", "-s", "60", *args], capture_output=True, timeout=4.0, check=False)
+                        if proc.returncode != 0 and self._ui is not None:
+                            self._type_uinput(run)
                 if idx < len(parts) - 1:
-                    subprocess.run(["wtype", "-k", "Return"], capture_output=True, timeout=2.0, check=False)
+                    subprocess.run(["wtype", "-s", "60", "-k", "Return"], capture_output=True, timeout=2.0, check=False)
             time.sleep(0.006)
             return
         if not self.is_wayland and self.has_xdotool:
-            subprocess.run(["xdotool", "type", "--delay", "2", "--clearmodifiers", "--", text], check=False, timeout=5.0)
+            for part in spare_keys().parts(text):
+                subprocess.run(["xdotool", "type", "--delay", "2", "--clearmodifiers", "--", part], check=False,
+                               timeout=5.0 + len(part) * 0.02)
             return
         if self._ui is not None:
             self._type_uinput(text)
@@ -374,10 +450,10 @@ class LinuxBackend:
             self._type_text(e.text or "")
             return
         if e.kind == "open":
-            from ..open_target import launch_target
+            from ..open_target import CannotOpen, launch_target
 
             ok, msg = launch_target(e.text or "")
             if not ok:
-                raise RuntimeError(msg)
+                raise CannotOpen(msg)
             return
         raise ValueError(f"unknown event kind {e.kind}")

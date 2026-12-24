@@ -13,6 +13,7 @@ import selectors
 import sys
 import threading
 import time
+from collections import deque
 from typing import Callable
 
 from ..safety.killswitch import KillSwitch
@@ -21,7 +22,30 @@ from .quartz import OUR_TAG
 
 ESC_KEYCODE = 53  # canonical Esc code used by handle() and tests
 LINUX_ESC_KEYCODE = 1  # evdev.ecodes.KEY_ESC
-_MOUSE_MOVE_JITTER_THRESHOLD = 14  # ignore tiny sensor jitter (<14 counts / 0.25s)
+TAKEOVER_DISTANCE = 60  # how far the pointer must really travel within MOVE_WINDOW_S
+MOVE_WINDOW_S = 0.5
+
+
+class PointerTravel:
+    """Tells someone taking the mouse from a shaking hand or a bumped desk.
+
+    It counts how far the pointer ends up from where it was, not how much it
+    moved: a tremor goes back and forth, a takeover goes somewhere."""
+
+    def __init__(self, distance: float = TAKEOVER_DISTANCE):
+        self.distance = distance
+        self._moves: deque[tuple[float, int, int]] = deque()
+
+    def moved(self, dx: int, dy: int, now: float) -> bool:
+        self._moves.append((now, dx, dy))
+        while now - self._moves[0][0] > MOVE_WINDOW_S:
+            self._moves.popleft()
+        x = sum(m[1] for m in self._moves)
+        y = sum(m[2] for m in self._moves)
+        if x * x + y * y < self.distance**2:
+            return False
+        self._moves.clear()
+        return True
 
 
 class UserInputMonitor:
@@ -37,6 +61,7 @@ class UserInputMonitor:
         self.last_user_input: float | None = None  # time.monotonic
         self.user_events = 0
         self.error: str | None = None
+        self.travel = PointerTravel()
         self._loop = None
         self._stop_r: int | None = None
         self._stop_w: int | None = None
@@ -115,8 +140,6 @@ class UserInputMonitor:
                 dev.close()
 
         mouse_btns = {ecodes.BTN_LEFT, ecodes.BTN_RIGHT, ecodes.BTN_MIDDLE, ecodes.BTN_SIDE, ecodes.BTN_EXTRA}
-        move_acc = 0
-        move_t = 0.0
         self._ready.set()
 
         try:
@@ -139,12 +162,8 @@ class UserInputMonitor:
                                     self.handle("scroll", None, tagged=False)
                                 elif ev.code in (ecodes.REL_X, ecodes.REL_Y):
                                     now = time.monotonic()
-                                    if now - move_t > 0.25:
-                                        move_acc = 0
-                                        move_t = now
-                                    move_acc += abs(ev.value)
-                                    if move_acc >= _MOUSE_MOVE_JITTER_THRESHOLD:
-                                        move_acc = 0
+                                    across = ev.code == ecodes.REL_X
+                                    if self.travel.moved(ev.value if across else 0, 0 if across else ev.value, now):
                                         self.handle("mouse_move", None, tagged=False, now=now)
                     except OSError:
                         try:

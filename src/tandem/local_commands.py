@@ -13,9 +13,10 @@ import shutil
 import subprocess
 
 from .act.events import HeldState, OSEvent, plan_events
-from .act.keys import parse_combo
+from .act.keys import MODIFIERS, parse_combo
 from .capture.displays import cursor_position, pick_display
 from .commands import parse_line
+from .handsfree import MAX_REPEAT, clean, parse_times
 from .open_target import launch_target, resolve_open_target, search_url
 
 
@@ -25,6 +26,7 @@ class LocalCommandResult:
     summary: str = ""
     dry_run: bool = False
     error: str | None = None
+    typed: str = ""  # text put into the focused field, so "scratch that" can take it back
 
 
 _SHORTCUT_PHRASES: dict[str, str] = {
@@ -34,6 +36,9 @@ _SHORTCUT_PHRASES: dict[str, str] = {
     "paste that": "ctrl+v",
     "cut": "ctrl+x",
     "undo": "ctrl+z",
+    "undo that": "ctrl+z",
+    "redo that": "ctrl+shift+z",
+    "cut that": "ctrl+x",
     "redo": "ctrl+shift+z",
     "select all": "ctrl+a",
     "save": "ctrl+s",
@@ -64,6 +69,7 @@ _SHORTCUT_PHRASES: dict[str, str] = {
     "press enter": "return",
     "escape": "escape",
     "backspace": "delete",
+    "delete that": "delete",
     "tab": "tab",
     "space": "space",
     "volume up": "volumeup",
@@ -74,6 +80,34 @@ _SHORTCUT_PHRASES: dict[str, str] = {
 
 def _clean_utterance(text: str) -> str:
     return re.sub(r"[.!?]+$", "", text.strip()).strip()
+
+
+_SPOKEN_KEYS = {
+    "page up": "pageup", "page down": "pagedown", "up arrow": "up", "down arrow": "down", "left arrow": "left",
+    "right arrow": "right", "arrow up": "up", "arrow down": "down", "arrow left": "left", "arrow right": "right",
+    "space bar": "space", "back space": "backspace", "caps lock": "capslock", "forward delete": "del",
+    "question mark": "shift+/", "full stop": ".", "dash": "-", "hyphen": "-", "windows": "super",
+    "volume up": "volumeup", "volume down": "volumedown", "delete": "del",
+}
+
+
+def spoken_combo(said: str) -> tuple[list[str], int] | None:
+    """"control shift t", "ctrl + c", "enter three times" -> (keys, times); None if any word is not a key."""
+    t = clean(said).replace("primary", "ctrl")
+    times = 1
+    m = re.match(r"^(.+?) (\S+ times|twice|once)$", t)
+    n = parse_times(m.group(2)) if m else None
+    if n:
+        t, times = m.group(1), max(1, min(MAX_REPEAT, n))
+    for words, key in _SPOKEN_KEYS.items():
+        t = re.sub(rf"\b{words}\b", key, t)
+    t = re.sub(r"\bf (\d{1,2})\b", r"f\1", t)
+    parts = [w for w in re.split(r"\s+(?:plus\s+)?|\+", t) if w and w not in {"key", "the", "letter", "and"}]
+    keys = parse_combo("+".join(parts)) if parts else None
+    # One modifier alone, or "a b c", is not something people press.
+    if not keys or sum(k not in MODIFIERS for k in keys) != 1:
+        return None
+    return keys, times
 
 
 def _open_direct(target: str, dry_run: bool) -> LocalCommandResult:
@@ -117,6 +151,19 @@ def try_local_command(text: str, backend, *, dry_run: bool = False) -> LocalComm
     cleaned = _clean_utterance(raw)
     low = cleaned.lower()
 
+    # "scroll down three times", "page down twice"
+    m = re.match(r"^(.+?) (twice|\S+ times)$", low)
+    times = parse_times(m.group(2)) if m and not low.startswith(("type ", "press ")) else None
+    if times and (low.startswith("scroll ") or m.group(1) in _SHORTCUT_PHRASES or m.group(1).endswith("click")):
+        res = LocalCommandResult(False)
+        for _ in range(min(times, MAX_REPEAT)):
+            res = try_local_command(m.group(1), backend, dry_run=dry_run)
+            if not res.matched or res.error or dry_run:
+                break
+        if res.matched and not res.error:
+            res.summary += f" {times} times"
+        return res
+
     # 1. Open / go to website, URL, or app (also catch common STT no-space merges like "Openx")
     m = re.match(r"^(?:please\s+)?(?:open|launch|go\s+to|visit)(?:\s+(?:up\s+)?|\b)(.+)$", low)
     if not m:
@@ -132,13 +179,13 @@ def try_local_command(text: str, backend, *, dry_run: bool = False) -> LocalComm
                 return res
 
     # 2. Instant web / YouTube search
-    m = re.match(r"^(?:please\s+)?(?:search\s+youtube\s+(?:for\s+)?|youtube\s+)(.+)$", cleaned, flags=re.I)
+    m = re.match(r"^(?:please\s+)?(?:search\s+youtube\s+(?:for\s+)?|youtube\s+search\s+(?:for\s+)?)(.+)$", cleaned, flags=re.I)
     if m:
         url = search_url(m.group(1), engine="youtube")
         return _open_direct(url, dry_run)
 
     m = re.match(r"^(?:please\s+)?(?:google|search\s+(?:google\s+)?for)\s+(.+)$", cleaned, flags=re.I)
-    if m:
+    if m and m.group(1).lower() not in {"it", "that", "this"}:
         url = search_url(m.group(1), engine="google")
         return _open_direct(url, dry_run)
 
@@ -173,8 +220,7 @@ def try_local_command(text: str, backend, *, dry_run: bool = False) -> LocalComm
             dx = lines
         if dry_run:
             return LocalCommandResult(True, summary=f"[dry-run] scroll {direction} ({lines} lines)", dry_run=True)
-        cx, cy = cursor_position()
-        backend.post(OSEvent("scroll", cx, cy, dx=dx, dy=dy))
+        backend.post(OSEvent("scroll", dx=dx, dy=dy))
         return LocalCommandResult(True, summary=f"scrolled {direction}")
 
     # 6. Click at current pointer
@@ -183,11 +229,11 @@ def try_local_command(text: str, backend, *, dry_run: bool = False) -> LocalComm
         count = 2 if "double" in low else 1
         if dry_run:
             return LocalCommandResult(True, summary=f"[dry-run] {low} at cursor", dry_run=True)
-        cx, cy = cursor_position()
+        # No position: the pointer is already there, and not every desktop can say where that is.
         for n in range(1, count + 1):
-            backend.post(OSEvent("mouse_down", cx, cy, button=button, click_state=n))
-            backend.post(OSEvent("mouse_up", cx, cy, button=button, click_state=n))
-        return LocalCommandResult(True, summary=f"{low} at ({cx:.0f}, {cy:.0f})")
+            backend.post(OSEvent("mouse_down", button=button, click_state=n))
+            backend.post(OSEvent("mouse_up", button=button, click_state=n))
+        return LocalCommandResult(True, summary=f"{low} where the pointer is")
 
     # 7. Direct type command: `type Hello world`
     m = re.match(r"^type\s+(.+)$", raw, flags=re.IGNORECASE | re.DOTALL)
@@ -196,22 +242,24 @@ def try_local_command(text: str, backend, *, dry_run: bool = False) -> LocalComm
         if len(payload) >= 2 and payload[0] == payload[-1] and payload[0] in {'"', "'"}:
             payload = payload[1:-1]
         if dry_run:
-            return LocalCommandResult(True, summary=f"[dry-run] type {payload!r}", dry_run=True)
+            return LocalCommandResult(True, summary=f"[dry-run] type {len(payload)} characters", dry_run=True)
         backend.post(OSEvent("unicode", text=payload))
-        return LocalCommandResult(True, summary=f"typed {payload!r}")
+        return LocalCommandResult(True, summary=f"typed {len(payload)} characters", typed=payload)
 
     # 8. Direct press command: `press ctrl+l` / `press primary+a`
     m = re.match(r"^press\s+(.+)$", low)
     if m:
-        combo = m.group(1).replace("primary", "ctrl")
-        keys = parse_combo(combo)
-        if keys:
+        spoken = spoken_combo(m.group(1))
+        if spoken:
+            keys, times = spoken
             cmd = parse_line(f"press {'+'.join(keys)}")
             evs = plan_events(cmd, None, HeldState())
+            name = "+".join(keys) + (f" {times} times" if times > 1 else "")
             if dry_run:
-                return LocalCommandResult(True, summary=f"[dry-run] press {'+'.join(keys)}", dry_run=True)
-            _post_events(backend, evs)
-            return LocalCommandResult(True, summary=f"pressed {'+'.join(keys)}")
+                return LocalCommandResult(True, summary=f"[dry-run] press {name}", dry_run=True)
+            for _ in range(times):
+                _post_events(backend, evs)
+            return LocalCommandResult(True, summary=f"pressed {name}")
 
     # 9. Everyday hands-free phrase shortcuts
     if low in _SHORTCUT_PHRASES:

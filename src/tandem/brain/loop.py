@@ -28,8 +28,10 @@ from ..safety.killswitch import KillSwitch
 from ..safety.shield import blocked_window_reason, sanitize_untrusted
 from ..tasks import TaskStore
 from ..telemetry import Telemetry
+from ..toolcalls import NO_SUCH_TOOL, TOOLS, use_tools
 from ..types import Frame
-from .prompt import build_context, system_prompt
+from .controls import Controls
+from .prompt import build_context, system_prompt, tools_prompt
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
 
@@ -38,7 +40,8 @@ DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
 class BrainConfig:
     max_turns: int = 6
     max_seconds: float = 120.0
-    max_tokens: int = 600
+    # Reasoning models spend this on thinking too; at 600 replies were cut off.
+    max_tokens: int = 4096
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     dry_run: bool = True
@@ -54,12 +57,14 @@ class BrainConfig:
     # How the planner writes X Y: "auto" (the provider's convention), "pixels"
     # or "norm1000" (a 0-1000 grid, converted to the frame's pixels).
     coordinate_space: str = "auto"
+    # "auto" (what suits the model), "on" (tool calls) or "off" (command lines).
+    tool_calls: str = "auto"
     incognito_shield: bool = True  # block model sends on incognito/private windows (password vaults always blocked)
 
 
 @dataclass
 class RunResult:
-    status: str  # done | unverified | max_turns | timeout | stopped | error
+    status: str  # done | unverified | max_turns | timeout | stuck | stopped | error
     summary: str = ""
     turns: int = 0
     commands: int = 0
@@ -82,6 +87,12 @@ class Printer:
         self.out.flush()
 
 
+def _same_action(a: Command, b: Command, slack: float) -> bool:
+    if a.verb != b.verb or a.args.keys() != b.args.keys():
+        return False
+    return all(abs(v - b.args[k]) <= slack if k in {"x", "y", "x1", "y1", "x2", "y2"} else v == b.args[k] for k, v in a.args.items())
+
+
 def _mono_to_session(clock: SessionClock, mono: float | None) -> float | None:
     return None if mono is None else clock.from_mono(mono)
 
@@ -98,6 +109,15 @@ class CommandSink(Protocol):
     killswitch: KillSwitch
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult: ...
     def release_all(self) -> list[OSEvent]: ...
+
+
+MAX_COMMANDS = 25  # in one reply; the prompt asks for 6
+# After one of these is refused, what follows would act on the wrong thing.
+LEADS = re.compile(r"(?:click|double|drag|type|press|open|\w+click)\b", re.I)
+SAME_AGAIN = 3  # the same text typed in this many turns: say so
+STUCK_AFTER = 4  # turns in a row that acted without the screen reacting
+SAME_SPOT = 0.01  # of the picture's width: closer than this is the same point
+SETTLE_S = 0.4  # no further change for this long: the screen has finished reacting
 
 
 class Brain:
@@ -120,13 +140,18 @@ class Brain:
         active_window: Callable[[], str | None] | None = None,
         user_idle: Callable[[], float] | None = None,
         pointer=None,
+        controls: Controls | None = None,
     ):
         self.provider = provider
         # Pointer lane for `point "..."` lines; None = not available here.
         self.pointer = pointer
+        # Numbered list of what is on screen; None = the planner works from the picture alone.
+        self.controls = controls
+        self._lost_place: str | None = None  # why the rest of this reply must not run
         self.decider = decider
         self.ring = ring
-        self.space = coordinate_space(provider, (config or BrainConfig()).coordinate_space)
+        self.tools = TOOLS if use_tools(provider, (config or BrainConfig()).tool_calls) else ()
+        self.space = NORM1000 if self.tools else coordinate_space(provider, (config or BrainConfig()).coordinate_space)
         self.executor = executor
         self.gate = gate
         self.clock = clock
@@ -146,6 +171,8 @@ class Brain:
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
         self.interrupted = asyncio.Event()
+        self.user_took_over = asyncio.Event()
+        executor.user_took_over = self.user_took_over.is_set
         self.task_from_partial = False
         self._done_summary: str | None = None
         self._last_dispatch_t: float | None = None
@@ -157,6 +184,10 @@ class Brain:
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
+        self._typed_before: dict[str, int] = {}  # text -> turns that typed it
+        self._acts: list[Command] = []  # what this turn did
+        self._acts_before: list[Command] = []  # what the last turn that did anything did
+        self._same_turns = 0  # turns in a row that did exactly that
         self.last_point = None  # PointResult of the last `point` line
 
     # ------------------------------------------------------------------ utils
@@ -166,6 +197,8 @@ class Brain:
 
     def interrupt(self, reason: str = "user input") -> None:
         """Called from the input monitor (any thread) when the user takes over."""
+        if reason.startswith("user"):
+            self.user_took_over.set()  # also cuts off a drag or typing that has begun
         self.interrupted.set()
         self._log("interrupt", reason=reason)
 
@@ -185,6 +218,8 @@ class Brain:
             gx, gy = self.cursor()
         except Exception:
             return None
+        if (gx, gy) == (0, 0):
+            return None  # what desktops that do not tell answer
         return Mapping.for_frame(frame).to_shot(gx, gy)
 
     async def _decide(self, questions, *, text: str, images=()) -> list | None:
@@ -247,6 +282,13 @@ class Brain:
             if assessment is not None:
                 assessment.cancel()
             return
+        if self._lost_place and cmd.verb in MUTATING | {"move", "done", "point"}:
+            # What follows a click that did not happen would land somewhere else.
+            self.confirmed.append(f"{cmd.as_written} (skipped: {self._lost_place})")
+            timing.extra["error"] = "skipped"
+            if assessment is not None:
+                assessment.cancel()
+            return
         if cmd.verb == "point":
             if assessment is not None:
                 assessment.cancel()  # each line the pointer returns is gated on its own
@@ -265,9 +307,9 @@ class Brain:
 
         if assessment is None:
             win_line = f"\nActive window: {self._turn_window}" if self._turn_window else ""
-            context = f"Task: {self.task}{win_line}\nRecent: {'; '.join(self.confirmed[-4:])}"
+            context = f"Task: {self.task}{win_line}\nRecent: {self._recent()}"
             assessment = asyncio.ensure_future(self.gate.assess(cmd, frame, context))
-        verdict: Verdict = await self.gate.finalize(cmd, await assessment)
+        verdict: Verdict = await self.gate.finalize(cmd, await assessment, frame)
         timing.extra["verdict"] = verdict.action
         if verdict.risk is not None:
             timing.extra["risk"] = round(verdict.risk, 3)
@@ -277,6 +319,8 @@ class Brain:
             timing.dispatched_t = self.clock.now()
             self.confirmed.append(f"{cmd.as_written} (denied: {verdict.reason})")
             self.print(f"  DENIED {cmd.raw}: {verdict.reason}")
+            if cmd.on:
+                self._lost_place = f"{cmd.as_written} was denied"
             self._finish_timing(timing)
             return
         # Stale-focus guard (live mode): if the focused window changed unexpectedly
@@ -303,8 +347,24 @@ class Brain:
                 self._log("stale_focus", expected=self._turn_window, actual=cur_window, command=cmd.raw)
                 self._finish_timing(timing)
                 return
+        if cmd.on and self.controls is not None:
+            # Last thing before acting: asking the user can take a minute.
+            placed = await asyncio.to_thread(self.controls.place, cmd, frame)
+            if placed is None:
+                self._lost_place = f"{cmd.as_written} is no longer there"
+                timing.dispatched_t = self.clock.now()
+                timing.extra["error"] = "control_gone"
+                self.confirmed.append(f"{cmd.as_written} (skipped: it is no longer there)")
+                self.feedback.append(f"{cmd.as_written}: that control moved out of view, changed or closed, so it and "
+                                     "the rest of that reply did not run. Use the new list.")
+                self.print(f"  GONE {cmd.as_written}")
+                self._finish_timing(timing)
+                return
+            cmd = placed
         res = await self.executor.execute(cmd, frame)
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
+        if cmd.verb in MUTATING | {"move"}:
+            self._acts.append(cmd)
         if cmd.verb in MUTATING:
             self._last_dispatch_t = timing.dispatched_t
             self._last_mutating_cmd = cmd
@@ -320,6 +380,8 @@ class Brain:
         if res.error:
             timing.extra["error"] = res.error
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
+            if cmd.verb == "open":
+                self._lost_place = f"{cmd.as_written} failed"
         self._finish_timing(timing)
 
     async def _point(self, cmd: Command, timing: ActionTiming, frame: Frame) -> None:
@@ -389,6 +451,11 @@ class Brain:
     def _finish_timing(self, timing: ActionTiming) -> None:
         self.timings.append(timing)
 
+    def _recent(self) -> str:
+        """The last commands for the risk check, without control names: having
+        clicked "Submit" says nothing about how risky the next command is."""
+        return "; ".join(re.sub(r' \[[^"]*"[^"]*"\]', "", c) for c in self.confirmed[-4:])
+
     def _task_cmd(self, cmd: Command) -> None:
         op = cmd.args["op"]
         if op == "add":
@@ -408,6 +475,18 @@ class Brain:
             return self.active_window()
         except Exception:
             return None
+
+    def _look_closer(self, cmd: Command) -> None:
+        """After a click that did nothing, show the planner that spot enlarged,
+        so it corrects its aim instead of clicking the same point again."""
+        frame = self.ring.newest()
+        if cmd.verb not in {"click", "double"} or frame is None:
+            return
+        w, h = min(320, frame.width), min(200, frame.height)
+        x = min(max(0, cmd.args["x"] - w // 2), frame.width - w)
+        y = min(max(0, cmd.args["y"] - h // 2), frame.height - h)
+        self.feedback.append("Do not click the same point again unless the close-up shows it is right.")
+        self._inspect(Command("inspect", {"x": x, "y": y, "w": w, "h": h}, f"inspect {x} {y} {w} {h}"), frame)
 
     def _inspect(self, cmd: Command, frame: Frame) -> None:
         """Crop the region from the newest frame for the next turn, with exact
@@ -503,6 +582,13 @@ class Brain:
             self.print(f"SHIELD: paused — refusing to send {shield_reason} to {self.provider.name}")
             self._log("shield_blocked", turn=turn, reason=shield_reason, window=self._turn_window)
             return 0, True
+        spots = {}
+        if self.controls is not None:
+            try:
+                spots = await asyncio.to_thread(self.controls.look, frame, incognito_shield=self.cfg.incognito_shield)
+            except Exception as exc:
+                self._log("controls_error", error=str(exc)[:200])
+        self._lost_place = None
         safe_window = sanitize_untrusted(self._turn_window) if self._turn_window else None
         a = self.tasks.active()
         context = build_context(
@@ -521,19 +607,24 @@ class Brain:
             hints=self.hints,
             dry_run=self.cfg.dry_run,
             space=self.space,
+            tools=bool(self.tools),
         )
         self.feedback = []
         images = list(frames) + self.extra_images
         self.extra_images = []
-        messages = [Message("system", system_prompt(self.space, pointer=self.pointer is not None)),
-                    Message("user", context)]
+        listed = "\n\n" + self.controls.describe(spots, frame, self.space) if spots else ""
+        system = tools_prompt() if self.tools else system_prompt(
+            self.space, pointer=self.pointer is not None, controls=self.controls is not None)
+        messages = [Message("system", system), Message("user", context + listed)]
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
             f"{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB -> {self.provider.name}"
         )
-        self._log("turn", turn=turn, frame_seq=frame.seq, frame_t=frame.t, request_t=request_t, context=context)
+        # The names of everything on screen stay out of the log.
+        self._log("turn", turn=turn, frame_seq=frame.seq, frame_t=frame.t, request_t=request_t, context=context,
+                  controls=len(spots))
 
-        parser = LineParser(width=frame.width, height=frame.height, space=self.space)
+        parser = LineParser(width=frame.width, height=frame.height, space=self.space, controls=spots)
         queue: asyncio.Queue = asyncio.Queue()
         n_cmds = 0
         watchers: list[asyncio.Task] = []
@@ -547,6 +638,8 @@ class Brain:
                 if self._hold is not None:
                     await self._hold.wait()  # an overlapped step_done may still end the task
                 await self._dispatch(cmd, timing, frame, assessment)
+                if timing.extra.get("error") in {"skipped", "control_gone", "stale_focus"}:
+                    continue  # nothing was done, so there is no effect to look for
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     self._turn_mutated = True
                 if not self.cfg.dry_run and cmd.verb in MUTATING:
@@ -559,14 +652,16 @@ class Brain:
         replan_task = None
         if self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
-        stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+        offered = {"tools": self.tools} if self.tools else {}
+        stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens, **offered)
         line_start: float | None = None
-        stopped = False
+        stopped = refused = False
+        typed: set[str] = set()
         text_parts: list[str] = []
         timing_obj = None
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
-            nonlocal n_cmds
+            nonlocal n_cmds, refused
             pt = getattr(self.provider, "timing", None)
             headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
             for p in parsed:
@@ -574,8 +669,16 @@ class Brain:
                     self.print(f"rejected: {p.raw!r} ({p.reason})")
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
+                    if LEADS.match(p.raw) and not refused:
+                        refused = True
+                        self.feedback.append("nothing after that line ran")
+                    continue
+                if refused and p.verb in MUTATING | {"move", "done", "point"}:
+                    n_cmds += 1
                     continue
                 n_cmds += 1
+                if p.verb == "type":
+                    typed.add(p.args["text"])
                 t = ActionTiming(
                     turn=turn,
                     index=n_cmds,
@@ -588,7 +691,7 @@ class Brain:
                 )
                 self.print(f"cmd {turn}.{n_cmds}  {p.raw}")
                 win_line = f"\nActive window: {self._turn_window}" if self._turn_window else ""
-                context = f"Task: {self.task}{win_line}\nRecent: {'; '.join(self.confirmed[-4:])}"
+                context = f"Task: {self.task}{win_line}\nRecent: {self._recent()}"
                 assessment = asyncio.create_task(self.gate.assess(p, frame, context))
                 assessments.append(assessment)
                 queue.put_nowait((p, t, assessment))
@@ -598,6 +701,10 @@ class Brain:
                 now = self.clock.now()
                 text_parts.append(chunk)
                 if self.killswitch.stopped or self.interrupted.is_set():
+                    stopped = True
+                    break
+                if n_cmds >= MAX_COMMANDS:
+                    self.feedback.append(f"Your reply was cut off after {n_cmds} commands. Send a few at a time.")
                     stopped = True
                     break
                 if line_start is None and chunk.strip():
@@ -645,13 +752,47 @@ class Brain:
             input_tokens=getattr(pt, "input_tokens", None),
             output_tokens=getattr(pt, "output_tokens", None),
         )
-        if n_cmds == 0:
-            self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
+        self._notice_repeats(typed)
+        self._notice_same_turn(frame)
+        unknown = [p for p in parser.prose if self.tools and p.startswith(NO_SUCH_TOOL)]
+        self.feedback += unknown[:1]
+        if n_cmds == 0 and not unknown:
+            self.feedback.append("Your last reply had no usable tool call. Reply with tool calls only." if self.tools else
+                                 "Your last reply had no valid command lines. Reply with commands only.")
             if parser.prose:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
         # App-response watchers keep running into the next turn: they only
         # fill in clocks, and the loop waits for the screen to react itself.
         return n_cmds, stopped
+
+    def _notice_repeats(self, typed: set[str]) -> None:
+        for text in typed:
+            self._typed_before[text] = self._typed_before.get(text, 0) + 1
+            if self._typed_before[text] >= SAME_AGAIN:
+                self.feedback.append(
+                    f"You have typed {text[:40]!r} in {self._typed_before[text]} turns and the task is still not done. "
+                    "Typing it again will not help. Look at what is really on the screen and do it another way."
+                )
+
+    def _notice_same_turn(self, frame: Frame) -> None:
+        """Small models can click one spot until time runs out. A clock or an ad
+        moving on the screen looks like a reaction, so say it whatever moved."""
+        acts, self._acts = self._acts, []
+        if not acts:
+            return
+        before, self._acts_before = self._acts_before, acts
+        same = len(acts) == len(before) and all(_same_action(a, b, SAME_SPOT * frame.width) for a, b in zip(acts, before))
+        self._same_turns = self._same_turns + 1 if same else 1
+        if self._same_turns < 2 or self.cfg.dry_run:  # a dry run's picture never changes, and its prompt says so
+            return
+        self.print(f"same action {self._same_turns} turns in a row: {acts[-1].raw}")
+        self.feedback.append(
+            f"You did the same thing {self._same_turns} turns in a row: {'; '.join(a.as_written for a in acts)}. The screenshot shows "
+            "what it led to. If that is not bringing the task closer, doing it again will not help: the target may be "
+            "wrong, or that step may already be done. Do the next step, or try another way."
+        )
+        if self._same_turns == SAME_AGAIN and not self.extra_images:
+            self._look_closer(acts[-1])
 
     async def _replan_watch(self, request_t: float) -> None:
         """Mid-stream stale-plan detection: an unexpected screen change (not
@@ -686,6 +827,8 @@ class Brain:
             f.meta.get("windows") != base.meta.get("windows") or (f.width, f.height) != (base.width, base.height)
         ):
             return False
+        if f.meta.get("small"):
+            return True
         rect = f.meta.get("changed_rect")
         if not isinstance(rect, list):
             return False
@@ -701,7 +844,11 @@ class Brain:
         Returns True if a screen change was observed (or no live mutation ran).
         """
         if not self.cfg.dry_run and self._last_dispatch_t is not None:
-            changed = await self.ring.wait_change_after(self._last_dispatch_t, self.cfg.app_response_timeout_s)
+            end = self.clock.now() + self.cfg.app_response_timeout_s
+            changed = seen = await self.ring.wait_change_after(self._last_dispatch_t, self.cfg.app_response_timeout_s)
+            # A button lighting up comes first, what it opens a moment later.
+            while seen is not None and seen.meta.get("small") and self.clock.now() < end:
+                seen = await self.ring.wait_change_after(seen.t, min(SETTLE_S, end - self.clock.now()))
             return changed is not None
         return True
 
@@ -748,7 +895,7 @@ class Brain:
         else:
             await self.ground_target(task, first)
         result = RunResult("max_turns")
-        turn = 0
+        turn = nothing_moved = 0
         while turn < self.cfg.max_turns:
             if self.killswitch.stopped:
                 result.status = "stopped"
@@ -756,6 +903,7 @@ class Brain:
                 break
             if self.clock.now() - start > self.cfg.max_seconds:
                 result.status = "timeout"
+                result.summary = f"I stopped after {self.cfg.max_seconds / 60:g} minutes and did not finish"
                 break
             if self.interrupted.is_set():
                 released = self.executor.release_all()
@@ -765,6 +913,7 @@ class Brain:
                 while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
                     await asyncio.sleep(0.1)
                 self.interrupted.clear()
+                self.user_took_over.clear()
                 self.feedback.append("The user interrupted; re-check the screen before acting.")
             turn += 1
             early = None
@@ -835,7 +984,7 @@ class Brain:
                     self.feedback.append(
                         f"No screen change detected after {self._last_mutating_cmd.as_written} "
                         f"({self.cfg.app_response_timeout_s:.1f}s). Verify on the new screenshot that "
-                        "the target was actually hit — if it missed, retry or use inspect X Y W H to zoom in; "
+                        f"the target was actually hit — if it missed, retry{'' if self.tools else ' or use inspect X Y W H to zoom in'}; "
                         "otherwise repeat done."
                     )
                     self._done_summary = None
@@ -864,8 +1013,18 @@ class Brain:
                 self.feedback.append(
                     f"No screen change detected after {self._last_mutating_cmd.as_written} "
                     f"({self.cfg.app_response_timeout_s:.1f}s). The action may have missed — check the "
-                    "screenshot, use inspect X Y W H to zoom in, or try a keyboard shortcut."
+                    f"screenshot, {'' if self.tools else 'use inspect X Y W H to zoom in, '}or try a keyboard shortcut."
                 )
+                self._look_closer(self._last_mutating_cmd)
+                nothing_moved += 1
+                if nothing_moved >= STUCK_AFTER:
+                    result.status = "stuck"
+                    result.summary = "I am stuck: nothing I try changes the screen"
+                    break
+            elif changed:
+                nothing_moved = 0
+        if result.status == "max_turns":
+            result.summary = f"I used all {turn} steps and did not finish"
         result.turns = turn
         # Clocks still waiting for a screen change are not worth waiting for.
         for w in self._watchers:

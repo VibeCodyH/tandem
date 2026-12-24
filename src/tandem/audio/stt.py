@@ -6,14 +6,19 @@
   mistral:<model>     Mistral /v1/audio/transcriptions (e.g. voxtral-mini-latest)
   groq:<model>        Groq / OpenAI-compatible transcription endpoint
   openai-compatible:<model>  local Whisper / Faster-Whisper / Speaches server
+  parakeet:local      offline Parakeet model in a warm worker process
   fake:<text>         returns fixed text (tests)
 """
 from __future__ import annotations
 
+import asyncio
 import base64
+import importlib.util
 import io
+import json
 import os
 from pathlib import Path
+import sys
 import time
 import wave
 from typing import Protocol
@@ -125,60 +130,156 @@ class FakeSTT:
 
 
 class ParakeetLocalTranscription:
-    """Zero-API-key offline STT using locally installed Parakeet TDT 0.6B (sherpa-onnx)."""
+    """Offline STT with Parakeet TDT 0.6B (sherpa-onnx). No key, no network.
 
-    _VENV_PY = Path.home() / ".local/share/parakeet-dictate/venv/bin/python"
-    _MODEL_DIR = Path.home() / ".paseo/models/local-speech/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"
+    One worker process loads the model once and stays up. Loading it for every
+    utterance cost 2 to 3 seconds per spoken word.
+    """
+
+    MODEL_NAME = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"
+    LOAD_TIMEOUT_S = 60.0
+    REPLY_TIMEOUT_S = 20.0
+
+    _shared: dict[str, "ParakeetLocalTranscription"] = {}
 
     def __init__(self, model: str = "local"):
         self.model = model or "local"
         self.name = f"parakeet:{self.model}"
         self.last_ms = 0.0
+        self._proc: asyncio.subprocess.Process | None = None
+        self._lock: asyncio.Lock | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._next_id = 0
+
+    @classmethod
+    def shared(cls, model: str = "local") -> "ParakeetLocalTranscription":
+        """One worker per app: the model takes about 1 GB of RAM."""
+        return cls._shared.setdefault(model, cls(model))
+
+    @classmethod
+    def python_candidates(cls) -> list[Path]:
+        env = os.environ.get("TANDEM_PARAKEET_PYTHON")
+        return ([Path(env)] if env else []) + [
+            Path.home() / ".local/share/tandem/voice-venv/bin/python",
+            Path.home() / ".local/share/parakeet-dictate/venv/bin/python",
+        ]
+
+    @classmethod
+    def model_candidates(cls) -> list[Path]:
+        env = os.environ.get("TANDEM_PARAKEET_MODEL")
+        return ([Path(env)] if env else []) + [
+            Path.home() / ".local/share/tandem/models" / cls.MODEL_NAME,
+            Path.home() / ".paseo/models/local-speech" / cls.MODEL_NAME,
+        ]
+
+    @classmethod
+    def find_python(cls) -> str | None:
+        for p in cls.python_candidates():
+            if p.is_file():
+                return str(p)
+        if importlib.util.find_spec("sherpa_onnx") and importlib.util.find_spec("numpy"):
+            return sys.executable
+        return None
+
+    @classmethod
+    def find_model(cls) -> Path | None:
+        return next((d for d in cls.model_candidates() if (d / "encoder.int8.onnx").is_file()), None)
 
     @classmethod
     def is_available(cls) -> bool:
-        return cls._VENV_PY.is_file() and (cls._MODEL_DIR / "encoder.int8.onnx").is_file()
+        return cls.find_python() is not None and cls.find_model() is not None
 
-    async def transcribe(self, pcm: bytes, rate: int) -> str:
-        import asyncio
-        import tempfile
-
-        if not self.is_available():
-            raise RuntimeError(
-                f"Local Parakeet model not found at {self._MODEL_DIR} (venv: {self._VENV_PY})"
-            )
-        t0 = time.perf_counter()
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
-            tf.write(pcm_to_wav(pcm, rate))
-            wav_path = tf.name
-        script = (
-            "import sys, wave, numpy as np, sherpa_onnx; "
-            "md, wp = sys.argv[1], sys.argv[2]; "
-            "r = sherpa_onnx.OfflineRecognizer.from_transducer("
-            "encoder=f'{md}/encoder.int8.onnx', decoder=f'{md}/decoder.int8.onnx', "
-            "joiner=f'{md}/joiner.int8.onnx', tokens=f'{md}/tokens.txt', "
-            "num_threads=4, model_type='nemo_transducer', provider='cpu'); "
-            "w = wave.open(wp, 'rb'); sr = w.getframerate(); "
-            "x = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0; "
-            "s = r.create_stream(); s.accept_waveform(sr, x); r.decode_stream(s); "
-            "print(s.result.text.strip())"
+    async def _start(self) -> asyncio.subprocess.Process:
+        py, model_dir = self.find_python(), self.find_model()
+        if py is None or model_dir is None:
+            raise RuntimeError("no local speech model installed (run: tandem voice-setup)")
+        threads = max(2, min(4, (os.cpu_count() or 4) // 2))
+        proc = await asyncio.create_subprocess_exec(
+            py, str(Path(__file__).with_name("parakeet_worker.py")), str(model_dir), str(threads),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
         try:
-            proc = await asyncio.create_subprocess_exec(
-                str(self._VENV_PY), "-c", script, str(self._MODEL_DIR), wav_path,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            out, err = await asyncio.wait_for(proc.communicate(), timeout=20.0)
-            self.last_ms = (time.perf_counter() - t0) * 1000
-            if proc.returncode != 0:
-                raise RuntimeError(f"Parakeet STT failed: {err.decode(errors='replace')[:200]}")
-            return out.decode("utf-8", errors="replace").strip()
-        finally:
+            line = await asyncio.wait_for(proc.stdout.readline(), timeout=self.LOAD_TIMEOUT_S)
+            hello = json.loads(line) if line else {"error": "speech worker exited while loading"}
+            if not hello.get("ready"):
+                raise RuntimeError(f"local speech model failed to load: {hello.get('error')}")
+        except BaseException:
+            self._kill(proc)
+            raise
+        return proc
+
+    @staticmethod
+    def _kill(proc: asyncio.subprocess.Process | None) -> None:
+        if proc is not None and proc.returncode is None:
             try:
-                os.unlink(wav_path)
-            except OSError:
+                proc.kill()
+            except ProcessLookupError:
                 pass
+
+    async def _ensure(self) -> asyncio.subprocess.Process:
+        if self._proc is None or self._proc.returncode is not None:
+            self._proc = await self._start()
+        return self._proc
+
+    def _loop_lock(self) -> asyncio.Lock:
+        """The worker's pipes belong to one event loop; start over on a new one."""
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._loop is not loop:
+            self._kill(self._proc)
+            self._proc, self._loop, self._lock = None, loop, asyncio.Lock()
+        return self._lock
+
+    async def warm(self) -> None:
+        """Load the model before the first utterance needs it."""
+        async with self._loop_lock():
+            await self._ensure()
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        text = await self._ask(pcm, rate)
+        # Now and then it hears nothing, or only "Mm.", in a clear single word.
+        # Starting a little later got all of those right in tests.
+        lead = rate * 120 // 1000 * 2
+        if text.lower().strip(" .") in {"", "mm", "mm-hmm", "mhm", "hmm"} and len(pcm) > 4 * lead:
+            text = await self._ask(pcm[lead:], rate) or text
+        return text
+
+    async def _ask(self, pcm: bytes, rate: int) -> str:
+        async with self._loop_lock():
+            for attempt in (1, 2):
+                proc = await self._ensure()
+                t0 = time.perf_counter()
+                self._next_id += 1
+                req = {"id": self._next_id, "rate": rate, "bytes": len(pcm)}
+                try:
+                    proc.stdin.write(json.dumps(req).encode() + b"\n" + pcm)
+                    await proc.stdin.drain()
+                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=self.REPLY_TIMEOUT_S)
+                    if not line:
+                        raise ConnectionError("speech worker died")
+                except (ConnectionError, TimeoutError):
+                    self._drop()
+                    if attempt == 2:
+                        raise RuntimeError("local speech model stopped responding") from None
+                    continue
+                except BaseException:
+                    # Cancelled with a reply still on its way: the next caller must not read it.
+                    self._drop()
+                    raise
+                self.last_ms = (time.perf_counter() - t0) * 1000
+                resp = json.loads(line)
+                if resp.get("error"):
+                    raise RuntimeError(f"Parakeet STT failed: {str(resp['error'])[:200]}")
+                return str(resp.get("text") or "").strip()
+        raise AssertionError("unreachable")
+
+    def _drop(self) -> None:
+        self._kill(self._proc)
+        self._proc = None
+
+    def close(self) -> None:
+        self._drop()
 
 
 def resolve_auto_stt(config: Config) -> str:
@@ -203,7 +304,7 @@ def make_stt(spec: str, config: Config) -> STT:
     if vendor == "fake":
         return FakeSTT(model)
     if vendor == "parakeet":
-        return ParakeetLocalTranscription(model or "local")
+        return ParakeetLocalTranscription.shared(model or "local")
     if vendor in {"gemini", "google"}:
         return GeminiTranscription(model or "gemini-2.5-flash", config.api_key("gemini"), config.base_url("gemini"))
     if vendor in {"openai", "groq", "mistral", "openai-compatible"}:

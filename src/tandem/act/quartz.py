@@ -109,11 +109,11 @@ class QuartzBackend:
             self._post(ev, e.flags)
             return
         if e.kind == "open":
-            from ..open_target import launch_target
+            from ..open_target import CannotOpen, launch_target
 
             ok, msg = launch_target(e.text or "")
             if not ok:
-                raise RuntimeError(msg)
+                raise CannotOpen(msg)
             return
         raise ValueError(f"unknown event kind {e.kind}")
 

@@ -166,9 +166,15 @@ def default_ui_prefs() -> dict[str, Any]:
         "decider": "local",
         "stt": "auto",
         "mode": "dry-run",  # "dry-run" | "drive"
-        "display": -1,  # -1 = all displays combined, 0 = active window/cursor, 1..N = specific display
+        "display": 0,  # 0 = the one with the active window (sharpest picture), -1 = all combined, 1..N = specific display
         "speak_replies": False,
         "continuous_voice": True,
+        "end_silence_ms": 900,  # pause that ends a sentence; raise it for slower or halting speech
+        "confirm_timeout_s": 60,
+        "start_asleep": False,  # start at login, listening only for "wake up"
+        "reduced_motion": False,
+        "large_ui": False,
+        "voice_corrections": {},  # {"what it writes": "what I mean"}
         "local_commands": True,
         "hide_while_driving": True,
         "show_overlay": False,

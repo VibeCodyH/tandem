@@ -122,7 +122,8 @@ class ClaudeCLIProvider:
                     if isinstance(b, dict) and b.get("type") == "text" and b.get("text"):
                         self.timing.mark_token()
                         emitted = True
-                        yield str(b["text"])
+                        # Blocks arrive whole, and the next one starts a new line.
+                        yield str(b["text"]).rstrip("\n") + "\n"
             elif etype == "result":
                 if ev.get("is_error"):
                     raise ProviderError(f"Claude CLI error: {str(ev.get('result') or 'failed')[:240]}")

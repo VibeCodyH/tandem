@@ -1,6 +1,8 @@
 """Smart URL, website-alias, and Linux/macOS application launcher for `open`."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+import os
 from pathlib import Path
 import re
 import shutil
@@ -126,6 +128,79 @@ def search_url(query: str, engine: str = "google") -> str:
     return f"https://www.google.com/search?q={q}"
 
 
+@dataclass(frozen=True)
+class DesktopApp:
+    id: str  # what gtk-launch takes
+    name: str
+    program: str
+
+
+def _home_folders() -> list[Path]:
+    try:
+        return [d for d in Path.home().iterdir() if d.is_dir() and not d.name.startswith(".")]
+    except OSError:
+        return []
+
+
+def _app_dirs() -> list[Path]:
+    home = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")
+    system = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+    dirs = [home, *system.split(":"), str(Path.home() / ".local/share/flatpak/exports/share"), "/var/lib/flatpak/exports/share"]
+    return list(dict.fromkeys(Path(d) / "applications" for d in dirs if d))
+
+
+def parse_desktop_entry(app_id: str, text: str) -> DesktopApp | None:
+    """The launcher in a .desktop file, or None if it is hidden or not an app."""
+    entry: dict[str, str] = {}
+    section = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            section = line
+        elif section == "[Desktop Entry]" and "=" in line and not line.startswith("#"):
+            k, _, v = line.partition("=")
+            entry.setdefault(k.strip(), v.strip())
+    if entry.get("Type", "Application") != "Application" or "true" in (entry.get("NoDisplay"), entry.get("Hidden")):
+        return None
+    words = [w for w in entry.get("Exec", "").split() if "=" not in w and w != "env"]
+    return DesktopApp(app_id, entry.get("Name", app_id), Path(words[0].strip('"')).name.lower() if words else "")
+
+
+def desktop_apps() -> list[DesktopApp]:
+    seen: dict[str, DesktopApp | None] = {}
+    for d in _app_dirs():
+        for f in sorted(d.glob("*.desktop")) if d.is_dir() else []:
+            if f.stem not in seen:  # the user's own copy hides the system one
+                try:
+                    seen[f.stem] = parse_desktop_entry(f.stem, f.read_text(encoding="utf-8", errors="replace"))
+                except OSError:
+                    continue
+    return [a for a in seen.values() if a is not None]
+
+
+def find_desktop_app(said: str, apps: list[DesktopApp] | None = None) -> DesktopApp | None:
+    """The installed app a spoken name means, best kind of match first."""
+    want = " ".join(re.sub(r"[^\w\s]+", " ", said.lower()).split())
+    if not want:
+        return None
+    apps = desktop_apps() if apps is None else apps
+    names = [(" ".join(re.sub(r"[^\w\s]+", " ", a.name.lower()).split()), a) for a in apps]
+    tests = (
+        lambda n, a: n == want or n.replace(" ", "") == want.replace(" ", ""),
+        lambda n, a: want in (a.program, a.id.lower(), a.id.lower().rsplit(".", 1)[-1]),
+        lambda n, a: len(want) >= 3 and (n.startswith(want + " ") or n.endswith(" " + want)),
+    )
+    for test in tests:
+        found = [a for n, a in names if test(n, a)]
+        if found:
+            return min(found, key=lambda a: len(a.name))
+    return None
+
+
+class CannotOpen(RuntimeError):
+    """The app or site asked for did not open. The planner can try something else."""
+
+
 def resolve_open_target(target: str) -> tuple[str, list[str] | None]:
     """Return (human_label, argv_to_spawn_or_None) for a URL, site alias, or app."""
     raw = (target or "").strip().strip('"').strip("'")
@@ -153,28 +228,22 @@ def resolve_open_target(target: str) -> tuple[str, list[str] | None]:
         if chosen:
             return low, chosen
 
-    # 5. Direct executable in PATH
-    if " " not in raw and shutil.which(low):
-        return low, [low]
-
-    # 6. Local file/folder path
+    # 5. File or folder. A bare word is only ever a folder in the home directory.
     p = Path(raw).expanduser()
-    if p.exists():
+    if not p.is_absolute():
+        p = next((d for d in _home_folders() if d.name.lower() == low.removesuffix(" folder")), p)
+    if p.is_absolute() and p.exists():
         return str(p), (["open", str(p)] if sys.platform == "darwin" else ["xdg-open", str(p)])
 
-    # 7. macOS `open -a`
+    # 6. macOS `open -a`
     if sys.platform == "darwin":
         return raw, ["open", "-a", raw]
 
-    # 8. Linux `.desktop` entry via gtk-launch
-    if shutil.which("gtk-launch"):
-        for d in (Path.home() / ".local/share/applications", Path("/usr/share/applications")):
-            if not d.is_dir():
-                continue
-            for desktop in d.glob("*.desktop"):
-                stem = desktop.stem.lower()
-                if stem == low or low in stem.split("."):
-                    return desktop.stem, ["gtk-launch", desktop.stem]
+    # 7. An installed desktop app. Programs without a launcher are not started:
+    # a misheard word must not run `reboot` or `yes`.
+    app = find_desktop_app(low)
+    if app is not None and shutil.which("gtk-launch"):
+        return app.name, ["gtk-launch", app.id]
 
     return raw, None
 

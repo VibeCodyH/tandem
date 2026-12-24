@@ -57,7 +57,7 @@ SECRETS_PATTERN = re.compile(
 
 HIGH_RISK_PATTERN = re.compile(
     r"\b(?:send|sent|delete|remove|erase|trash|empty\s+trash|wipe|destroy|permanently|"
-    r"buy|purchase|pay|payment|checkout|order\s+now|charge|transfer|wire|deposit|withdraw|refund|"
+    r"buy|purchase|pay|payment|checkout|order\s+now|place\s+(?:\w+\s+)?order|charge|transfer|wire|deposit|withdraw|refund|"
     r"publish|broadcast|post|tweet|submit|sign|sign\s*out|log\s*out|unsubscribe|uninstall|"
     r"format|overwrite|sudo|rm\s+-rf|drop\s+table|reset|deactivate|"
     r"grant|owner|admin|passkey|credential|2fa|mfa|private\s+key|backup\s+code|authorize|"

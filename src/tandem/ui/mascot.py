@@ -55,6 +55,7 @@ class TandemMascotOrb(QWidget):
         self._state_t = 0.0
         self._mic = 0.0
         self._smooth_mic = 0.0
+        self._reduced_motion = False
 
     def set_state(self, state: str) -> None:
         if state != self._state:
@@ -62,10 +63,23 @@ class TandemMascotOrb(QWidget):
             self._state_t = 0.0
             self.update()
 
+    def set_reduced_motion(self, reduced: bool) -> None:
+        """Freeze on one frame per state; set_state() still repaints."""
+        reduced = bool(reduced)
+        if reduced != self._reduced_motion:
+            self._reduced_motion = reduced
+            self.update()
+
+    @property
+    def reduced_motion(self) -> bool:
+        return self._reduced_motion
+
     def set_mic(self, level: float) -> None:
         self._mic = _clamp(level, 0.0, 1.0)
 
     def step(self, dt: float = 0.016) -> None:
+        if self._reduced_motion:
+            return
         self._phase = (self._phase + dt) % 10000.0
         self._state_t += dt
         self._smooth_mic += (self._mic - self._smooth_mic) * 0.28
@@ -159,6 +173,15 @@ class TandemMascotOrb(QWidget):
                 QColor(254, 243, 199, 230),
                 2.0,
                 1.5,
+            )
+        if state == "Asleep":
+            # Dim slate halo: clearly resting, distinct from Idle emerald
+            return (
+                QColor(100, 116, 139, 70),
+                QColor(100, 116, 139, 120),
+                QColor(203, 213, 225, 150),
+                0.7,
+                0.4,
             )
         # Idle: calm, sleek emerald breathing glow
         return (

@@ -10,7 +10,9 @@ import math
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -47,10 +49,13 @@ from .qt import (
     QRectF,
     QSystemTrayIcon,
     Qt,
+    QtCore,
+    QtGui,
     QTabWidget,
     QTimer,
     QVBoxLayout,
     QWidget,
+    QtWidgets,
     Signal,
 )
 from .secrets import (
@@ -85,57 +90,130 @@ DECIDER_PRESETS = [
 STATE_COLORS = {
     "Idle": "#94a3b8",
     "Listening": "#22c55e",
+    "Asleep": "#64748b",
     "Thinking": "#a855f7",
     "Working": "#38bdf8",
     "Waiting": "#f59e0b",
     "Waiting for you": "#f59e0b",
-    "Paused": "#f59e0b",
+    "Paused": "#f472b6",
     "Done": "#10b981",
     "Error": "#ef4444",
 }
 
-PILL_QSS = """
-QLineEdit#PillInput {
+_QAccessible = getattr(QtGui, "QAccessible", None)
+_QAccessibleEvent = getattr(QtGui, "QAccessibleEvent", None)
+_QAccessibleAnnouncementEvent = getattr(QtGui, "QAccessibleAnnouncementEvent", None)
+
+
+def _a11y_announce(obj: QWidget | None, message: str) -> None:
+    """Speak `message` to a screen reader; silently does nothing without AT."""
+    if _QAccessible is None or obj is None or not message:
+        return
+    try:
+        if _QAccessibleAnnouncementEvent is not None:
+            _QAccessible.updateAccessibility(_QAccessibleAnnouncementEvent(obj, message))
+        elif _QAccessibleEvent is not None:
+            _QAccessible.updateAccessibility(_QAccessibleEvent(obj, _QAccessible.Event.Alert))
+    except Exception:
+        pass
+
+
+def _a11y_alert(obj: QWidget | None) -> None:
+    if _QAccessible is None or _QAccessibleEvent is None or obj is None:
+        return
+    try:
+        _QAccessible.updateAccessibility(_QAccessibleEvent(obj, _QAccessible.Event.Alert))
+    except Exception:
+        pass
+
+
+def _a11y_name_changed(obj: QWidget | None) -> None:
+    if _QAccessible is None or _QAccessibleEvent is None or obj is None:
+        return
+    try:
+        _QAccessible.updateAccessibility(_QAccessibleEvent(obj, _QAccessible.Event.NameChanged))
+    except Exception:
+        pass
+
+
+def _pill_qss(scale: float = 1.0) -> str:
+    """Pill stylesheet; status text never below 13 px, confirm targets 44 px."""
+    inp = round(14 * scale)
+    sub = max(13, round(13 * scale))
+    cfm_lbl = max(13, round(13 * scale))
+    cfm_btn = max(14, round(14 * scale))
+    cfm_min_h = max(44, round(44 * scale))
+    return f"""
+QLineEdit#PillInput {{
     background: transparent;
     border: none;
     color: #f8fafc;
     font-family: Inter, "Noto Sans", sans-serif;
-    font-size: 14px;
+    font-size: {inp}px;
     font-weight: 600;
     selection-background-color: rgba(56, 189, 248, 120);
-}
-QLabel#SubStatus {
+}}
+QLabel#SubStatus {{
     background-color: rgba(12, 18, 30, 215);
     border: 1px solid rgba(255, 255, 255, 34);
     border-radius: 10px;
     color: rgba(226, 232, 240, 235);
     font-family: Inter, "Noto Sans", sans-serif;
-    font-size: 11px;
+    font-size: {sub}px;
     font-weight: 500;
     padding: 3px 10px;
-}
-QFrame#ConfirmPill {
+}}
+QFrame#ConfirmPill {{
     background-color: rgba(120, 53, 15, 225);
     border: 1px solid rgba(251, 191, 36, 190);
     border-radius: 14px;
-}
-QFrame#ConfirmPill QLabel {
+}}
+QFrame#ConfirmPill QLabel {{
     color: #fef3c7;
-    font-size: 11px;
-}
-QFrame#ConfirmPill QPushButton {
+    font-size: {cfm_lbl}px;
+}}
+QFrame#ConfirmPill QPushButton {{
     background-color: rgba(255, 255, 255, 26);
     border: 1px solid rgba(255, 255, 255, 50);
     border-radius: 9px;
-    padding: 3px 9px;
+    padding: 3px 12px;
     color: #ffffff;
-    font-size: 11px;
+    font-size: {cfm_btn}px;
     font-weight: 600;
-}
-QFrame#ConfirmPill QPushButton:hover {
+    min-height: {cfm_min_h}px;
+}}
+QFrame#ConfirmPill QPushButton:hover {{
     background-color: rgba(255, 255, 255, 45);
-}
+}}
+QFrame#ConfirmPill QPushButton:focus {{
+    border: 2px solid #fde68a;
+}}
+QFrame#HelpPill {{
+    background-color: rgba(12, 32, 48, 228);
+    border: 1px solid rgba(56, 189, 248, 150);
+    border-radius: 14px;
+}}
+QFrame#HelpPill QLabel {{
+    color: #e0f2fe;
+    font-size: {cfm_lbl}px;
+}}
+QFrame#HelpPill QPushButton {{
+    background-color: rgba(255, 255, 255, 26);
+    border: 1px solid rgba(255, 255, 255, 50);
+    border-radius: 9px;
+    padding: 3px 12px;
+    color: #ffffff;
+    font-size: {cfm_btn}px;
+    font-weight: 600;
+    min-height: {cfm_min_h}px;
+}}
+QFrame#HelpPill QPushButton:focus {{
+    border: 2px solid #7dd3fc;
+}}
 """
+
+
+PILL_QSS = _pill_qss(1.0)
 
 DIALOG_QSS = """
 QDialog {
@@ -382,6 +460,23 @@ class StateChip(QLabel):
         self.show()
 
 
+class StateLineEdit(QLineEdit):
+    """Command input whose state placeholder stays visible while focused.
+
+    Some styles (notably Breeze) hide placeholder text on focus, which would
+    erase Tandem's state text exactly when a keyboard user is driving it.
+    """
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if not self.text() and self.hasFocus() and self.placeholderText():
+            p = QPainter(self)
+            p.setPen(self.palette().color(self.palette().ColorRole.PlaceholderText))
+            p.setFont(self.font())
+            p.drawText(self.rect().adjusted(2, 0, -2, 0), Qt.AlignmentFlag.AlignCenter, self.placeholderText())
+            p.end()
+
+
 class CircleIconButton(QPushButton):
     """Crisp custom-painted frosted glass circular icon button (mic | stop | more)."""
 
@@ -486,6 +581,26 @@ class CircleIconButton(QPushButton):
         p.end()
 
 
+def _labeled_row(form: QFormLayout, text: str, field: QWidget) -> QLabel:
+    """QFormLayout row whose visible label is also the field's AT buddy."""
+    label = QLabel(text)
+    label.setBuddy(field)
+    form.addRow(label, field)
+    return label
+
+
+def _nearest_index(cb: QComboBox, value: int) -> int:
+    best, best_dist = 0, None
+    for i in range(cb.count()):
+        try:
+            dist = abs(int(cb.itemData(i)) - value)
+        except (TypeError, ValueError):
+            continue
+        if best_dist is None or dist < best_dist:
+            best, best_dist = i, dist
+    return best
+
+
 class SettingsDialog(QDialog):
     def __init__(
         self,
@@ -521,7 +636,9 @@ class SettingsDialog(QDialog):
             fetch_btn = QPushButton("Fetch API Models")
             fetch_btn.clicked.connect(lambda _checked=False: on_fetch(self.local_url_edit.text().strip()))
             p_row.addWidget(fetch_btn)
-        form.addRow("Planner model:", p_row)
+        _planner_lbl = QLabel("Planner model:")
+        _planner_lbl.setBuddy(self.provider_cb)
+        form.addRow(_planner_lbl, p_row)
 
         self.local_url_edit = QLineEdit()
         self.local_url_edit.setPlaceholderText("http://localhost:8000/v1 (llama.cpp / vLLM / LAN server)")
@@ -531,25 +648,25 @@ class SettingsDialog(QDialog):
             if cfg_url and cfg_url != "http://localhost:8000/v1":
                 cur_local_url = cfg_url
         self.local_url_edit.setText(cur_local_url)
-        form.addRow("OpenAI-compat URL:", self.local_url_edit)
+        _labeled_row(form, "OpenAI-compat URL:", self.local_url_edit)
 
         self.live_cb = QComboBox()
         self.live_cb.setEditable(True)
         self.live_cb.addItems(live_models or LIVE_PRESETS)
         self.live_cb.setCurrentText(self.prefs.get("live_provider", LIVE_PRESETS[0]))
-        form.addRow("Live realtime model:", self.live_cb)
+        _labeled_row(form, "Live realtime model:", self.live_cb)
 
         self.stt_cb = QComboBox()
         self.stt_cb.setEditable(True)
         self.stt_cb.addItems(STT_PRESETS)
         self.stt_cb.setCurrentText(self.prefs.get("stt", "auto"))
-        form.addRow("Speech-to-text:", self.stt_cb)
+        _labeled_row(form, "Speech-to-text:", self.stt_cb)
 
         self.decider_cb = QComboBox()
         self.decider_cb.setEditable(True)
         self.decider_cb.addItems(DECIDER_PRESETS)
         self.decider_cb.setCurrentText(self.prefs.get("decider", "local"))
-        form.addRow("Safety decider:", self.decider_cb)
+        _labeled_row(form, "Safety decider:", self.decider_cb)
 
         self.mode_cb = QComboBox()
         self.mode_cb.addItem("Drive (real mouse & keyboard)", "drive")
@@ -557,7 +674,7 @@ class SettingsDialog(QDialog):
         idx_m = self.mode_cb.findData(self.prefs.get("mode", "drive"))
         if idx_m >= 0:
             self.mode_cb.setCurrentIndex(idx_m)
-        form.addRow("Input mode:", self.mode_cb)
+        _labeled_row(form, "Input mode:", self.mode_cb)
 
         self.display_cb = QComboBox()
         displays = list_displays()
@@ -567,10 +684,10 @@ class SettingsDialog(QDialog):
         self.display_cb.addItem("Auto (active monitor)", 0)
         for i, d in enumerate(displays, 1):
             self.display_cb.addItem(f"{d.name or f'Display {i}'} ({d.width_pt:.0f}x{d.height_pt:.0f})", i)
-        idx_d = self.display_cb.findData(int(self.prefs.get("display", -1 if len(displays) > 1 else 0)))
+        idx_d = self.display_cb.findData(int(self.prefs.get("display", 0)))
         if idx_d >= 0:
             self.display_cb.setCurrentIndex(idx_d)
-        form.addRow("Screen capture:", self.display_cb)
+        _labeled_row(form, "Screen capture:", self.display_cb)
 
         self.continuous_chk = QCheckBox("Hands-free continuous listening (stay listening between commands)")
         self.continuous_chk.setChecked(bool(self.prefs.get("continuous_voice", True)))
@@ -598,6 +715,96 @@ class SettingsDialog(QDialog):
 
         tabs.addTab(t_models, "Models & Voice")
 
+        t_a11y = QWidget()
+        aform = QFormLayout(t_a11y)
+        aform.setSpacing(10)
+
+        self.patience_cb = QComboBox()
+        self.patience_cb.addItem("Normal — ends after a 0.9 s pause", 900)
+        self.patience_cb.addItem("Relaxed — ends after a 1.5 s pause", 1500)
+        self.patience_cb.addItem("Slow — ends after a 2.5 s pause", 2500)
+        try:
+            patience_ms = int(self.prefs.get("end_silence_ms", 900))
+        except (TypeError, ValueError):
+            patience_ms = 900
+        self.patience_cb.setCurrentIndex(_nearest_index(self.patience_cb, patience_ms))
+        self.patience_cb.setAccessibleName("Speech patience")
+        self.patience_cb.setAccessibleDescription(
+            "How long a pause ends what you say. Pick Slow if your speech has pauses in it."
+        )
+        _labeled_row(aform, "Speech patience:", self.patience_cb)
+
+        self.confirm_time_cb = QComboBox()
+        self.confirm_time_cb.addItem("30 seconds", 30)
+        self.confirm_time_cb.addItem("60 seconds", 60)
+        self.confirm_time_cb.addItem("120 seconds", 120)
+        try:
+            confirm_s = int(self.prefs.get("confirm_timeout_s", 60))
+        except (TypeError, ValueError):
+            confirm_s = 60
+        self.confirm_time_cb.setCurrentIndex(_nearest_index(self.confirm_time_cb, confirm_s))
+        self.confirm_time_cb.setAccessibleName("Confirmation time")
+        self.confirm_time_cb.setAccessibleDescription(
+            "How long Tandem waits for your yes or no before it does nothing."
+        )
+        _labeled_row(aform, "Confirmation time:", self.confirm_time_cb)
+
+        corr_box = QWidget()
+        corr_lay = QVBoxLayout(corr_box)
+        corr_lay.setContentsMargins(0, 0, 0, 0)
+        corr_lay.setSpacing(6)
+        self.corrections_table = QtWidgets.QTableWidget(0, 2)
+        self.corrections_table.setHorizontalHeaderLabels(["What it hears", "What you meant"])
+        self.corrections_table.horizontalHeader().setStretchLastSection(True)
+        self.corrections_table.verticalHeader().setVisible(False)
+        self.corrections_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.corrections_table.setMinimumHeight(120)
+        self.corrections_table.setAccessibleName("Fix words it mishears")
+        self.corrections_table.setAccessibleDescription(
+            "Word pairs. When Tandem hears the left word, it uses the right word instead."
+        )
+        for heard, meant in sorted((self.prefs.get("voice_corrections") or {}).items()):
+            self._correction_add_row(str(heard), str(meant))
+        corr_lay.addWidget(self.corrections_table)
+        corr_btns = QHBoxLayout()
+        corr_btns.setSpacing(6)
+        corr_add = QPushButton("Add word")
+        corr_add.setAccessibleName("Add a misheard word pair")
+        corr_add.clicked.connect(lambda _c=False: self._correction_add_row())
+        corr_del = QPushButton("Remove selected")
+        corr_del.setAccessibleName("Remove the selected word pairs")
+        corr_del.clicked.connect(self._correction_del_rows)
+        corr_btns.addWidget(corr_add)
+        corr_btns.addWidget(corr_del)
+        corr_btns.addStretch()
+        corr_lay.addLayout(corr_btns)
+        _labeled_row(aform, "Fix words it mishears:", corr_box)
+        # The buddy of a container row is useless; point the label at the table.
+        aform.labelForField(corr_box).setBuddy(self.corrections_table)
+
+        self.reduced_motion_chk = QCheckBox("Reduce motion (no animation)")
+        self.reduced_motion_chk.setChecked(bool(self.prefs.get("reduced_motion", False)))
+        self.reduced_motion_chk.setAccessibleDescription(
+            "Stops the mascot and border animation. The picture only changes when Tandem's state changes."
+        )
+        aform.addRow(self.reduced_motion_chk)
+
+        self.large_ui_chk = QCheckBox("Large controls (easier to see and hit)")
+        self.large_ui_chk.setChecked(bool(self.prefs.get("large_ui", False)))
+        self.large_ui_chk.setAccessibleDescription(
+            "Makes the pill, buttons and text about one and a half times bigger."
+        )
+        aform.addRow(self.large_ui_chk)
+
+        self.start_asleep_chk = QCheckBox("Start listening at login, asleep until I say wake up")
+        self.start_asleep_chk.setChecked(bool(self.prefs.get("start_asleep", False)))
+        self.start_asleep_chk.setAccessibleDescription(
+            "Tandem listens from login but ignores everything until you say wake up."
+        )
+        aform.addRow(self.start_asleep_chk)
+
+        tabs.addTab(t_a11y, "Access & Speech")
+
         t_keys = QWidget()
         kform = QFormLayout(t_keys)
         self._key_edits: dict[str, QLineEdit] = {}
@@ -608,7 +815,9 @@ class SettingsDialog(QDialog):
             src = key_sources.get(env_name)
             edit.setPlaceholderText(f"Configured ({src}) — enter new key to replace" if src else f"Paste {env_name}...")
             self._key_edits[env_name] = edit
-            kform.addRow(f"{env_name}:", edit)
+            edit.setAccessibleName(f"{env_name} API key")
+            edit.setAccessibleDescription(desc)
+            _labeled_row(kform, f"{env_name}:", edit)
             hint = QLabel(desc)
             hint.setStyleSheet("color: #94a3b8; font-size: 11px;")
             kform.addRow("", hint)
@@ -618,6 +827,8 @@ class SettingsDialog(QDialog):
         llay = QVBoxLayout(t_log)
         log_view = QPlainTextEdit()
         log_view.setReadOnly(True)
+        log_view.setAccessibleName("Log and system check")
+        log_view.setAccessibleDescription("Recent Tandem activity, system check, displays and API key status.")
         log_view.setPlainText("\n".join(log_history or []) + "\n\n" + self._build_doctor_summary())
         llay.addWidget(log_view)
         tabs.addTab(t_log, "Log & Doctor")
@@ -649,6 +860,21 @@ class SettingsDialog(QDialog):
             lines.append(f"  {v:<12} {'FOUND ($' + src + ')' if src else 'not set'}")
         return "\n".join(lines)
 
+    def _correction_add_row(self, heard: str = "", meant: str = "") -> None:
+        table = self.corrections_table
+        row = table.rowCount()
+        table.insertRow(row)
+        table.setItem(row, 0, QtWidgets.QTableWidgetItem(heard))
+        table.setItem(row, 1, QtWidgets.QTableWidgetItem(meant))
+        if not heard and not meant:
+            table.setCurrentCell(row, 0)
+            table.editItem(table.item(row, 0))
+
+    def _correction_del_rows(self) -> None:
+        table = self.corrections_table
+        for row in sorted({i.row() for i in table.selectedIndexes()}, reverse=True):
+            table.removeRow(row)
+
     def update_discovered_models(self, planner: list[str], live: list[str]) -> None:
         cur_p = self.provider_cb.currentText()
         self.provider_cb.clear()
@@ -675,6 +901,20 @@ class SettingsDialog(QDialog):
         self.prefs["continuous_voice"] = self.continuous_chk.isChecked()
         self.prefs["local_commands"] = self.local_chk.isChecked()
         self.prefs["speak_replies"] = self.speak_chk.isChecked()
+        self.prefs["end_silence_ms"] = int(self.patience_cb.currentData() or 900)
+        self.prefs["confirm_timeout_s"] = int(self.confirm_time_cb.currentData() or 60)
+        corrections: dict[str, str] = {}
+        for row in range(self.corrections_table.rowCount()):
+            heard_item = self.corrections_table.item(row, 0)
+            meant_item = self.corrections_table.item(row, 1)
+            heard = (heard_item.text() if heard_item else "").strip().lower()
+            meant = (meant_item.text() if meant_item else "").strip()
+            if heard and meant:
+                corrections[heard] = meant
+        self.prefs["voice_corrections"] = corrections
+        self.prefs["reduced_motion"] = self.reduced_motion_chk.isChecked()
+        self.prefs["large_ui"] = self.large_ui_chk.isChecked()
+        self.prefs["start_asleep"] = self.start_asleep_chk.isChecked()
         for env_name, edit in self._key_edits.items():
             val = edit.text().strip()
             if val:
@@ -687,6 +927,7 @@ class TandemWindow(QWidget):
     """Floating animated Tandem mascot orb hovering above a sleek compact glass pill."""
 
     _ipc_signal = Signal(str, dict)
+    _desktop_motion_signal = Signal(bool)
 
     # Compact floating layout geometry (window has transparent padding for soft shadows & orb glow)
     _WIN_W = 312
@@ -707,9 +948,15 @@ class TandemWindow(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setStyleSheet(PILL_QSS)
+
+        self._ui_scale = 1.6 if self.prefs.get("large_ui", False) else 1.0
+        self.setStyleSheet(_pill_qss(self._ui_scale))
+        self.setAccessibleName("Tandem voice control")
+        self.setAccessibleDescription("Floating voice control. Microphone, command input, stop and anchor.")
 
         self._drag_pos = None
+        self._drag_press_pos = None
+        self._drag_moved = False
         self._pending_confirm_id: str | None = None
         self._confirm_remaining = 0
         self._confirm_summary = ""
@@ -717,10 +964,13 @@ class TandemWindow(QWidget):
         self._live_models = list(LIVE_PRESETS)
         self._active_settings_dlg: SettingsDialog | None = None
         self._current_state = "Idle"
+        self._paused_will_continue = False
         self._mic_level = 0.0
         self._anim_phase = 0.0
         self._anim_last_t = time.monotonic()
         self._log_history: list[str] = []
+        self._desktop_animations = True  # refined once by the background probe below
+        self._reduced_motion = bool(self.prefs.get("reduced_motion", False))
 
         self.overlay = CompanionOverlay()
         self.engine = TandemEngine(self.prefs)
@@ -728,7 +978,7 @@ class TandemWindow(QWidget):
         self._build_ui()
         self._connect_signals()
         self._setup_tray()
-        self._update_pill_size()
+        self._apply_ui_scale()
         self._position_top_center()
 
         # 60 FPS smooth animation loop for mascot character + halo + glass aura
@@ -736,6 +986,9 @@ class TandemWindow(QWidget):
         self._anim_timer.setInterval(16)
         self._anim_timer.timeout.connect(self._tick_anim)
         self._anim_timer.start()
+        self._apply_motion()
+        self._desktop_motion_signal.connect(self._on_desktop_motion)
+        self._probe_desktop_motion()
 
         # Fetch live models from configured APIs in background
         QTimer.singleShot(400, self.engine.fetch_models)
@@ -771,27 +1024,34 @@ class TandemWindow(QWidget):
 
         self.mic_btn = CircleIconButton("mic", size=34)
         self.mic_btn.setToolTip("Talk (Alt + Space)")
+        self.mic_btn.setAccessibleName("Microphone")
+        self.mic_btn.setAccessibleDescription("Turn listening on or off. Same as Alt+Space.")
         self.mic_btn.clicked.connect(lambda: self.engine.toggle_voice())
         row.addWidget(self.mic_btn)
 
-        self.input_edit = QLineEdit()
+        self.input_edit = StateLineEdit()
         self.input_edit.setObjectName("PillInput")
         self.input_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
         pal = self.input_edit.palette()
         pal.setColor(pal.ColorRole.PlaceholderText, QColor("#e2e8f0"))
         self.input_edit.setPalette(pal)
         self.input_edit.setPlaceholderText("Ready")
+        self.input_edit.setAccessibleName("Command input — Ready")
+        self.input_edit.setAccessibleDescription("Type a command and press Enter. This also shows what Tandem is doing.")
         self.input_edit.returnPressed.connect(self._submit_text)
         self.input_edit.textEdited.connect(lambda _: self._bump_idle_timer())
         row.addWidget(self.input_edit, stretch=1)
 
         self.stop_btn = CircleIconButton("stop", size=34)
         self.stop_btn.setToolTip("Stop (Esc twice anywhere)")
+        self.stop_btn.setAccessibleName("Stop")
+        self.stop_btn.setAccessibleDescription("Stop what Tandem is doing. Saying stop works too.")
         self.stop_btn.clicked.connect(self._on_stop_clicked)
         row.addWidget(self.stop_btn)
 
-        self.anchor_btn = CircleIconButton("anchor", size=26)
+        self.anchor_btn = CircleIconButton("anchor", size=32)
         self.anchor_btn.set_active(bool(self.prefs.get("anchor_enabled", False)))
+        self.anchor_btn.setAccessibleName("Anchor position")
         self._refresh_anchor_tooltip()
         self.anchor_btn.clicked.connect(self._toggle_anchor)
         row.addWidget(self.anchor_btn)
@@ -800,30 +1060,200 @@ class TandemWindow(QWidget):
         self.sub_lbl = QLabel("", self)
         self.sub_lbl.setObjectName("SubStatus")
         self.sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sub_lbl.setWordWrap(True)
+        self.sub_lbl.setAccessibleName("Status message")
         self.sub_lbl.hide()
 
         # Optional safety confirmation pill beneath the bar
         self.confirm_frame = QFrame(self)
         self.confirm_frame.setObjectName("ConfirmPill")
-        c_lay = QHBoxLayout(self.confirm_frame)
-        c_lay.setContentsMargins(10, 6, 10, 6)
-        c_lay.setSpacing(6)
+        self.confirm_frame.setAccessibleName("Confirmation")
+        self.confirm_frame.setAccessibleDescription("Tandem is asking permission to do something risky.")
+        c_lay = QVBoxLayout(self.confirm_frame)
+        c_lay.setContentsMargins(10, 8, 10, 8)
+        c_lay.setSpacing(8)
         self.confirm_lbl = QLabel("")
         self.confirm_lbl.setWordWrap(True)
-        c_lay.addWidget(self.confirm_lbl, stretch=1)
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.clicked.connect(lambda: self._reply_confirm(False))
-        ok_btn = QPushButton("Allow")
-        ok_btn.clicked.connect(lambda: self._reply_confirm(True))
-        c_lay.addWidget(cancel_btn)
-        c_lay.addWidget(ok_btn)
+        self.confirm_lbl.setAccessibleName("What Tandem wants to do")
+        c_lay.addWidget(self.confirm_lbl)
+        c_btns = QHBoxLayout()
+        c_btns.setSpacing(8)
+        self.confirm_no_btn = QPushButton("Don't do it")
+        self.confirm_no_btn.setMinimumHeight(44)
+        self.confirm_no_btn.setAccessibleName("Don't do it")
+        self.confirm_no_btn.setAccessibleDescription("Say no. Tandem will not do it. This is the safe choice.")
+        self.confirm_no_btn.clicked.connect(lambda: self._reply_confirm(False))
+        self.confirm_yes_btn = QPushButton("Confirm")
+        self.confirm_yes_btn.setMinimumHeight(44)
+        self.confirm_yes_btn.setAccessibleName("Confirm")
+        self.confirm_yes_btn.setAccessibleDescription("Say yes. Tandem will go ahead and do it.")
+        self.confirm_yes_btn.clicked.connect(lambda: self._reply_confirm(True))
+        c_btns.addWidget(self.confirm_no_btn, stretch=1)
+        c_btns.addWidget(self.confirm_yes_btn, stretch=1)
+        c_lay.addLayout(c_btns)
+        QWidget.setTabOrder(self.confirm_no_btn, self.confirm_yes_btn)
+        self.confirm_no_btn.installEventFilter(self)
+        self.confirm_yes_btn.installEventFilter(self)
         self.confirm_frame.hide()
+
+        # Optional spoken-commands help panel beneath the bar
+        self.help_frame = QFrame(self)
+        self.help_frame.setObjectName("HelpPill")
+        self.help_frame.setAccessibleName("What you can say")
+        h_lay = QVBoxLayout(self.help_frame)
+        h_lay.setContentsMargins(12, 8, 12, 8)
+        h_lay.setSpacing(4)
+        self.help_body = QLabel("")
+        self.help_body.setWordWrap(True)
+        self.help_body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.help_body.setAccessibleName("Spoken commands")
+        h_lay.addWidget(self.help_body)
+        self.help_hide_btn = QPushButton("Hide")
+        self.help_hide_btn.setMinimumHeight(44)
+        self.help_hide_btn.setAccessibleName("Hide help")
+        self.help_hide_btn.setAccessibleDescription("Close this list of spoken commands.")
+        self.help_hide_btn.clicked.connect(self._hide_help)
+        self.help_hide_btn.installEventFilter(self)
+        h_lay.addWidget(self.help_hide_btn)
+        self.help_frame.hide()
+        self._help_page = 0
 
         # Floating animated Tandem Mascot Orb overlapping the top center of the pill!
         self.orb = TandemMascotOrb(self)
         self.orb.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.orb.setAccessibleName("Tandem mascot")
+        self.orb.setAccessibleDescription("Decorative picture. Tandem's state is announced as text.")
         self.orb.move((self._WIN_W - self.orb.width()) // 2, 0)
         self.orb.raise_()
+
+    def _apply_ui_scale(self) -> None:
+        """Resize pill, buttons and text from the large_ui pref (live)."""
+        s = 1.6 if self.prefs.get("large_ui", False) else 1.0
+        self._ui_scale = s
+        self._WIN_W = round(312 * s)
+        self._PILL_X = round(14 * s)
+        self._PILL_W = round(284 * s)
+        self._PILL_H = round(48 * s)
+        self.setStyleSheet(_pill_qss(s))
+        self._pill_bar.setGeometry(self._PILL_X, self._PILL_Y, self._PILL_W, self._PILL_H)
+        btn = round(34 * s)
+        self.mic_btn.setFixedSize(btn, btn)
+        self.stop_btn.setFixedSize(btn, btn)
+        anchor = max(32, round(32 * s))
+        self.anchor_btn.setFixedSize(anchor, anchor)
+        target = max(44, round(44 * s))
+        self.confirm_no_btn.setMinimumHeight(target)
+        self.confirm_yes_btn.setMinimumHeight(target)
+        self.help_hide_btn.setMinimumHeight(target)
+        self.orb.move((self._WIN_W - self.orb.width()) // 2, 0)
+        self._update_pill_size()
+
+    def _apply_motion(self) -> None:
+        self._reduced_motion = bool(self.prefs.get("reduced_motion", False)) or not self._desktop_animations
+        self.orb.set_reduced_motion(self._reduced_motion)
+        self._update_anim_timer()
+
+    def _update_anim_timer(self) -> None:
+        """Run the 16 ms loop only while something on screen actually moves."""
+        if self._reduced_motion or self._current_state in ("Idle", "Asleep"):
+            if self._anim_timer.isActive():
+                self._anim_timer.stop()
+            return
+        if not self._anim_timer.isActive():
+            self._anim_last_t = time.monotonic()
+            self._anim_timer.start()
+
+    def _probe_desktop_motion(self) -> None:
+        """Read GNOME's enable-animations once, off the UI thread."""
+        def probe() -> None:
+            enabled = True
+            try:
+                r = subprocess.run(
+                    ["gsettings", "get", "org.gnome.desktop.interface", "enable-animations"],
+                    capture_output=True, text=True, timeout=8.0,
+                )
+                if r.returncode == 0 and r.stdout.strip().lower() == "false":
+                    enabled = False
+            except Exception:
+                pass
+            self._desktop_motion_signal.emit(enabled)
+
+        threading.Thread(target=probe, name="tandem-motion-probe", daemon=True).start()
+
+    def _on_desktop_motion(self, enabled: bool) -> None:
+        self._desktop_animations = bool(enabled)
+        self._apply_motion()
+
+    def _state_text(self, state: str) -> str:
+        if state == "Paused":
+            return "Paused — will continue" if self._paused_will_continue else "Paused — Tandem stopped"
+        return {
+            "Idle": "Ready",
+            "Listening": "Listening",
+            "Asleep": "Asleep — say wake up",
+            "Thinking": "Thinking",
+            "Working": "Working",
+            "Waiting": "Confirm",
+            "Waiting for you": "Confirm",
+            "Done": "Done",
+            "Error": "Error",
+        }.get(state, state)
+
+    def _help_topics(self) -> list[tuple[str, list[str]]]:
+        try:
+            from ..handsfree import HELP_TOPICS
+
+            return [(str(title), [str(p) for p in phrases]) for title, phrases in HELP_TOPICS]
+        except Exception:
+            return []
+
+    def _help_pages(self) -> list[str]:
+        """The spoken commands, split so each page fits on this screen."""
+        lines = [
+            "%s: %s" % (title, ", ".join('"%s"' % p for p in phrases)) for title, phrases in self._help_topics()
+        ] or ['Try "what can I say", "stop", "go to sleep", "wake up", "confirm" or "no".']
+        screen = self.screen() or QApplication.primaryScreen()
+        room = screen.availableGeometry().height() - self._PILL_Y - self._PILL_H - 80 if screen else 600
+
+        def fits(page: list[str]) -> bool:
+            self.help_body.setText(self._help_text(page, 1, 2))
+            self.help_frame.layout().invalidate()
+            return self._fitted_height(self.help_frame, self._PILL_W, 60) <= room
+
+        pages: list[list[str]] = [[]]
+        for line in lines:
+            if pages[-1] and not fits([*pages[-1], line]):
+                pages.append([])
+            pages[-1].append(line)
+        return [self._help_text(page, n, len(pages)) for n, page in enumerate(pages, 1)]
+
+    @staticmethod
+    def _help_text(page: list[str], n: int, of: int) -> str:
+        head = "What you can say" + (f" ({n} of {of})" if of > 1 else "")
+        more = '\n\nFor the next page, say "what can I say" again.' if of > 1 else ""
+        return f"{head}:\n\n" + "\n\n".join(page) + more
+
+    def _show_help(self) -> None:
+        pages = self._help_pages()
+        self._help_page = (self._help_page + 1) % len(pages) if self.help_frame.isVisible() else 0
+        body = pages[self._help_page]
+        self.help_body.setText(body)
+        self.help_frame.show()
+        self._update_pill_size()
+        self.show()
+        self.raise_()
+        self.help_hide_btn.setFocus()
+        _a11y_alert(self.help_frame)
+        _a11y_announce(self.help_frame, " ".join(body.split()))
+
+    def _hide_help(self) -> None:
+        if self.help_frame.isVisible():
+            self.help_frame.hide()
+            self._update_pill_size()
+            self.input_edit.setFocus()
+
+    def _confirm_text(self) -> str:
+        return f'{self._confirm_summary} ({self._confirm_remaining}s)\nSay "confirm" or "no"'
 
     def _tick_anim(self) -> None:
         if not self.isVisible():
@@ -933,14 +1363,31 @@ class TandemWindow(QWidget):
 
         p.end()
 
+    def _fitted_height(self, widget: QWidget, width: int, minimum: int, maximum: int | None = None) -> int:
+        h = widget.heightForWidth(width)
+        if h is None or h <= 0:
+            h = widget.sizeHint().height()
+        h = max(minimum, h)
+        if maximum is not None:
+            h = min(maximum, h)
+        return h
+
     def _update_pill_size(self) -> None:
         y = self._PILL_Y + self._PILL_H + 6
         if self.sub_lbl.isVisible():
-            self.sub_lbl.setGeometry(self._PILL_X + 10, y, self._PILL_W - 20, 24)
-            y += 28
+            line = self.sub_lbl.fontMetrics().lineSpacing()
+            w = self._PILL_W - 20
+            h = self._fitted_height(self.sub_lbl, w, line + 14, line * 3 + 14)
+            self.sub_lbl.setGeometry(self._PILL_X + 10, y, w, h)
+            y += h + 4
         if self.confirm_frame.isVisible():
-            self.confirm_frame.setGeometry(self._PILL_X, y, self._PILL_W, 46)
-            y += 50
+            h = self._fitted_height(self.confirm_frame, self._PILL_W, max(44, round(44 * self._ui_scale)) + 12)
+            self.confirm_frame.setGeometry(self._PILL_X, y, self._PILL_W, h)
+            y += h + 4
+        if self.help_frame.isVisible():
+            h = self._fitted_height(self.help_frame, self._PILL_W, 60)
+            self.help_frame.setGeometry(self._PILL_X, y, self._PILL_W, h)
+            y += h + 4
         self.setFixedSize(self._WIN_W, max(self._PILL_Y + self._PILL_H + 12, y + 6))
         self.orb.raise_()
         self.update()
@@ -956,8 +1403,9 @@ class TandemWindow(QWidget):
         self.engine.voice_toggled.connect(self._on_voice_toggled)
         self.engine.live_toggled.connect(self._on_live_toggled)
         self.engine.models_discovered.connect(self._on_models_discovered)
-        self.engine.say_received.connect(lambda s: self._set_substatus(s, persist=False))
-        self.engine.error_occurred.connect(lambda e: self._set_substatus(e[:90], persist=False))
+        self.engine.help_requested.connect(self._show_help)
+        self.engine.say_received.connect(self._on_say)
+        self.engine.error_occurred.connect(self._on_error_text)
 
     def _setup_tray(self) -> None:
         self.tray = QSystemTrayIcon(_make_tray_icon(None), self)
@@ -1040,9 +1488,11 @@ class TandemWindow(QWidget):
     def _refresh_anchor_tooltip(self) -> None:
         if self.prefs.get("anchor_enabled"):
             ax, ay = self.prefs.get("anchor_x"), self.prefs.get("anchor_y")
-            self.anchor_btn.setToolTip(f"Anchored at ({ax}, {ay}) — click to unanchor")
+            tip = f"Anchored at ({ax}, {ay}) — click to unanchor"
         else:
-            self.anchor_btn.setToolTip("Anchor Tandem here (always open in this spot)")
+            tip = "Anchor Tandem here (always open in this spot)"
+        self.anchor_btn.setToolTip(tip)
+        self.anchor_btn.setAccessibleDescription(tip)
 
     def _toggle_anchor(self) -> None:
         if self.prefs.get("anchor_enabled"):
@@ -1109,6 +1559,7 @@ class TandemWindow(QWidget):
         self.engine.run_text(text)
 
     def _on_stop_clicked(self) -> None:
+        self._paused_will_continue = False
         self.engine.stop_all()
         self.input_edit.clear()
         self._clear_substatus()
@@ -1125,9 +1576,30 @@ class TandemWindow(QWidget):
         self._log_history.append(line)
         if len(self._log_history) > 200:
             del self._log_history[:-200]
-        if line.startswith(("Instant:", "Result (", "Live act:", "Error:", "Live error:", "Tandem:", "cmd ")):
+        if line.startswith("Paused: you took over"):
+            self._paused_will_continue = True
+        elif line.startswith(("KILL SWITCH", "Stopped:", "Result (stopped", "Result (interrupted")):
+            self._paused_will_continue = False
+        if line.startswith(("Instant:", "Stopped:", "Result (", "Live act:", "Error:", "Live error:", "Local error:", "Tandem:", "cmd ")):
             clean = line.replace("Instant: ", "").replace("Live act: ", "")
-            self._set_substatus(clean[:46], persist=False)
+            is_error = line.startswith(("Error:", "Live error:", "Local error:"))
+            self._set_substatus(clean, persist=is_error)
+            if is_error:
+                self._announce_status(clean)
+
+    def _on_say(self, text: str) -> None:
+        if text in ("Stopped.", "Nothing is running."):
+            self._paused_will_continue = False
+        self._set_substatus(text, persist=False)
+
+    def _on_error_text(self, text: str) -> None:
+        self._paused_will_continue = False
+        self._set_substatus(text, persist=True)
+        self._announce_status(text)
+
+    def _announce_status(self, text: str) -> None:
+        _a11y_alert(self.sub_lbl)
+        _a11y_announce(self.sub_lbl, text)
 
     def _set_substatus(self, text: str, *, persist: bool = False) -> None:
         clean = (text or "").strip()
@@ -1135,8 +1607,11 @@ class TandemWindow(QWidget):
             self._clear_substatus()
             return
         self.sub_lbl.setText(clean)
+        self.sub_lbl.setAccessibleDescription(clean)
         if not self.sub_lbl.isVisible():
             self.sub_lbl.show()
+            self._update_pill_size()
+        else:
             self._update_pill_size()
         if persist:
             self._sub_clear_timer.stop()
@@ -1150,24 +1625,25 @@ class TandemWindow(QWidget):
             self._update_pill_size()
 
     def _on_state(self, state: str) -> None:
+        if self._current_state == "Asleep" and state == "Listening" and not self.isVisible():
+            self.show()  # woken by voice after starting in the tray
+            self.raise_()
+            QTimer.singleShot(35, self._apply_saved_or_default_position)
         self._current_state = state
         self.orb.set_state(state)
         badge = STATE_COLORS.get(state) if state in ("Listening", "Thinking", "Working", "Error", "Done") else None
         self.tray.setIcon(_make_tray_icon(badge))
         active_job = state in ("Listening", "Thinking", "Working", "Waiting", "Waiting for you")
         self.stop_btn.set_active(active_job)
-        placeholders = {
-            "Listening": "Listening",
-            "Thinking": "Thinking...",
-            "Working": "Working...",
-            "Waiting": "Confirm",
-            "Waiting for you": "Confirm",
-            "Done": "Done",
-            "Error": "Error",
-        }
-        self.input_edit.setPlaceholderText(placeholders.get(state, "Ready"))
+        text = self._state_text(state)
+        self.input_edit.setPlaceholderText(text)
+        self.input_edit.setAccessibleName(f"Command input — {text}")
+        self.orb.setAccessibleDescription(f"Tandem is {text}. The state is also shown as text.")
+        _a11y_name_changed(self.input_edit)
+        _a11y_announce(self.input_edit, text)
         self.update()
-        if state in ("Idle", "Done", "Paused"):
+        self._update_anim_timer()
+        if state in ("Idle", "Done", "Paused", "Asleep"):
             self._bump_idle_timer()
         else:
             self._idle_timer.stop()
@@ -1199,7 +1675,8 @@ class TandemWindow(QWidget):
             and not self.engine._live_on
             and self._pending_confirm_id is None
             and self._active_settings_dlg is None
-            and self._current_state in ("Idle", "Done", "Paused")
+            and not self.help_frame.isVisible()
+            and self._current_state in ("Idle", "Done", "Paused", "Asleep")
         ):
             self._idle_timer.start()
         else:
@@ -1213,7 +1690,8 @@ class TandemWindow(QWidget):
             and not self.engine._live_on
             and self._pending_confirm_id is None
             and self._active_settings_dlg is None
-            and self._current_state in ("Idle", "Done", "Paused")
+            and not self.help_frame.isVisible()
+            and self._current_state in ("Idle", "Done", "Paused", "Asleep")
             and not self.input_edit.text().strip()
         ):
             self.hide()
@@ -1227,21 +1705,25 @@ class TandemWindow(QWidget):
 
     def _show_confirm(self, cid: str, summary: str, countdown: int) -> None:
         self._pending_confirm_id = cid
-        self._confirm_remaining = countdown
+        self._confirm_remaining = max(1, int(countdown))
         self._confirm_summary = summary
-        self.confirm_lbl.setText(f"Confirm ({countdown}s): {summary}")
-        self.confirm_frame.show()
+        self.confirm_lbl.setText(self._confirm_text())
+        if not self.confirm_frame.isVisible():
+            self.confirm_frame.show()
         self._update_pill_size()
         self._confirm_timer.start()
         self.show()
         self.raise_()
+        self.confirm_no_btn.setFocus()
+        _a11y_alert(self.confirm_frame)
+        _a11y_announce(self.confirm_frame, "Confirmation needed. " + " ".join(self._confirm_text().split()))
 
     def _tick_confirm(self) -> None:
         self._confirm_remaining -= 1
         if self._confirm_remaining <= 0:
             self._reply_confirm(False)
             return
-        self.confirm_lbl.setText(f"Confirm ({self._confirm_remaining}s): {self._confirm_summary}")
+        self.confirm_lbl.setText(self._confirm_text())
 
     def _hide_confirm(self) -> None:
         self._confirm_timer.stop()
@@ -1249,6 +1731,7 @@ class TandemWindow(QWidget):
         if self.confirm_frame.isVisible():
             self.confirm_frame.hide()
             self._update_pill_size()
+            self.input_edit.setFocus()
 
     def _reply_confirm(self, approved: bool) -> None:
         cid = self._pending_confirm_id
@@ -1278,6 +1761,8 @@ class TandemWindow(QWidget):
                 self.prefs = dict(dlg.prefs)
                 self.engine.update_prefs(self.prefs)
                 self._rebuild_tray_menu()
+                self._apply_ui_scale()
+                self._apply_motion()
                 self._set_substatus(f"Saved: {self.prefs['provider']}")
                 self.engine.fetch_models()
         finally:
@@ -1314,10 +1799,15 @@ class TandemWindow(QWidget):
     def _handle_ipc_on_ui(self, action: str, req: dict) -> None:
         if action == "toggle":
             self._toggle_visible()
-        elif action == "summon":
-            self._summon_and_talk("live")
-        elif action == "summon_voice":
-            self._summon_and_talk("voice")
+        elif action in {"summon", "summon_voice"}:
+            on = self.engine._live_on if action == "summon" else self.engine._voice_on
+            if on and self.isVisible() and not self.engine._handsfree.asleep:
+                self.engine.stop_all()  # the same key again: stop and tuck away
+                self._idle_timer.stop()
+                self.hide()
+            else:
+                self.engine.wake()
+                self._summon_and_talk("live" if action == "summon" else "voice")
         elif action == "show":
             self._show_and_position()
             self.input_edit.setFocus()
@@ -1340,8 +1830,24 @@ class TandemWindow(QWidget):
         elif action == "quit":
             self._quit_app()
 
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        # A plain QWidget is not a dialog, so Enter would do nothing on a
+        # focused button; make Enter activate exactly like Space does.
+        if (
+            watched in (self.confirm_no_btn, self.confirm_yes_btn, self.help_hide_btn)
+            and event.type() == QtCore.QEvent.Type.KeyPress
+            and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+        ):
+            watched.click()
+            return True
+        return super().eventFilter(watched, event)
+
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if event.key() == Qt.Key.Key_Escape:
+            if self.help_frame.isVisible():
+                self._hide_help()
+                event.accept()
+                return
             if self.engine._live_on or self.engine._voice_on:
                 self.engine.stop_all()
             self._idle_timer.stop()
@@ -1354,6 +1860,8 @@ class TandemWindow(QWidget):
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._drag_press_pos = event.globalPosition().toPoint()
+            self._drag_moved = False
             event.accept()
         elif event.button() == Qt.MouseButton.RightButton:
             self._show_more_menu(event.globalPosition().toPoint())
@@ -1361,13 +1869,21 @@ class TandemWindow(QWidget):
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         if self._drag_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            self.move(event.globalPosition().toPoint() - self._drag_pos)
-            event.accept()
+            if not self._drag_moved and self._drag_press_pos is not None:
+                dist = (event.globalPosition().toPoint() - self._drag_press_pos).manhattanLength()
+                if dist >= QApplication.startDragDistance() * 3:
+                    self._drag_moved = True
+            if self._drag_moved:
+                self.move(event.globalPosition().toPoint() - self._drag_pos)
+                event.accept()
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        was_dragging = self._drag_pos is not None
+        was_dragging = self._drag_moved
         self._drag_pos = None
-        # If already anchored, dragging to a new spot automatically updates the anchor
+        self._drag_press_pos = None
+        self._drag_moved = False
+        # If already anchored, a real drag to a new spot updates the anchor;
+        # a tremor bump that never crossed the threshold leaves it alone.
         if was_dragging and self.prefs.get("anchor_enabled"):
             pos = get_tandem_window_pos()
             if pos is not None:
@@ -1413,6 +1929,8 @@ def main(argv: list[str] | None = None) -> int:
         win._summon_and_talk("live")
     elif start_voice:
         win._summon_and_talk("voice")
+    elif os.environ.get("TANDEM_START_ASLEEP") == "1":
+        win.engine.toggle_voice(True)  # no window: it opens on "wake up"
     return app.exec()
 
 

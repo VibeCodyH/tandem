@@ -53,7 +53,7 @@ class Capturer:
                 if cur is not None and (cur.display_id != self.display.display_id or cur.name != self.display.name):
                     self.display = cur
                     # Reset change gate so the new display's first frame is always kept
-                    self.gate._prev = None  # type: ignore[attr-defined]
+                    self.gate.reset()
             except Exception:
                 pass
         t = self.clock.now()
@@ -81,7 +81,8 @@ class Capturer:
             display=self.display,
             changed=changed,
             diff=round(score, 2),
-            meta={"grab_ms": self.stats["grab_ms"], "encode_ms": self.stats["encode_ms"], "backend": self.backend.name},
+            meta={"grab_ms": self.stats["grab_ms"], "encode_ms": self.stats["encode_ms"], "backend": self.backend.name,
+                  "small": changed and not self.gate.big},
         )
         self.ring.push(frame)
         if self.on_frame:

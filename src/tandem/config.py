@@ -74,12 +74,13 @@ class Config:
     exclude_bundle_ids: list[str] = field(default_factory=list)
 
     # brain
-    max_turns: int = 6
-    max_seconds: float = 120.0
-    max_tokens: int = 600
+    max_turns: int = 0  # 0 = enough for the mode, see turns_for
+    max_seconds: float = 0.0  # 0 = enough for the mode
+    max_tokens: int = 4096  # reasoning models think inside this limit too
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
+    tool_calls: str = "auto"  # how the planner answers: auto (per model) | on (tool calls) | off (command lines)
 
     # safety
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation
@@ -143,6 +144,14 @@ class Config:
         if env_name in envs:
             envs.remove(env_name)
         envs.insert(0, env_name)
+
+    def turns_for(self, live: bool) -> int:
+        """Real tasks need more than a handful of looks at the screen. A dry run
+        keeps looking at the same picture, so more turns only cost money."""
+        return self.max_turns or (30 if live else 6)
+
+    def seconds_for(self, live: bool) -> float:
+        return self.max_seconds or (600.0 if live else 120.0)
 
     def public_dict(self) -> dict[str, Any]:
         """Config for logs. Contains env var names only, never values."""

@@ -3,36 +3,61 @@ pipeline, Live mode, Local commands, Linux input backend, and KillSwitch."""
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+import os
+import re
+import sys
 from pathlib import Path
 import threading
 import time
 from typing import Any
+import unicodedata
 
+from .marks import Marks
 from .qt import QObject, Signal
 
 from ..act import DryRunBackend, make_live_backend
+from ..act.events import HeldState, OSEvent, plan_events
+from ..act.aim import aim, intended_control
 from ..act.ax import active_window, element_chain, query_actionable_elements
-from ..act.executor import Executor
+from ..act.executor import Executor, Stoppable, Stopped
 from ..act.interrupt import UserInputMonitor
 from ..act.mapping import Mapping
-from ..audio.sources import AudioStreamPlayer, mic_chunks, pcm_rms, resample, speak_text
-from ..audio.stt import make_stt
+from ..audio.listener import Listener
+from ..audio.sources import AudioStreamPlayer, Speaker, mic_chunks, pcm_rms, resample
+from ..audio.stt import STT, ParakeetLocalTranscription, make_stt
 from ..audio.vad import EnergyVAD
 from ..brain import Brain, BrainConfig
+from ..brain.controls import Controls
 from ..capture.backends import make_backend
 from ..capture.capturer import Capturer
-from ..capture.displays import cursor_position, focus_last_window, is_tandem_window_floating, pick_display
+from ..capture.displays import active_window_info, cursor_position, focus_last_window, pick_display
 from ..capture.gate import ChangeGate
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
-from ..commands import POINTER
+from ..commands import POINTER, parse_line
 from ..config import Config, load_config, split_spec
 from ..decide import get_decider
+from ..handsfree import STOP, HandsFree, Intent, clean
 from ..local_commands import try_local_command
+from ..pointing import Plan, Pointing
 from ..providers import get_provider
 from ..safety import KillSwitch, SafetyGate
+from ..safety.gate import DENY_TEXT, risky_control
+from ..safety.shield import sanitize_untrusted
 from ..tasks import TaskStore
 from ..telemetry import Telemetry
+from ..voice_setup import SetupError, set_autostart
+
+
+HELP_SPOKEN = (
+    'Say "show numbers" to click things, "show grid" to click anywhere, or "click" and a name. '
+    'You can say open, scroll, type, press, undo that, and again. '
+    'Say "go to sleep" when you are talking to someone. And at any time, say "stop".'
+)
+SCROLL_SPEEDS = [0.6, 0.35, 0.2, 0.12, 0.07, 0.04]  # seconds per line
+MAX_SCROLL_S = 90.0
+TOLD_TO_STOP = "The user said stop. Do nothing until they ask for something."
 
 
 class _OverlayExecutor(Executor):
@@ -41,6 +66,8 @@ class _OverlayExecutor(Executor):
     def __init__(self, backend, clock, killswitch, *, live: bool, on_target):
         super().__init__(backend, clock, killswitch, live=live)
         self._on_target = on_target
+        if live and sys.platform != "darwin":
+            self.aim = aim
 
     async def execute(self, cmd, frame):
         if cmd.verb in POINTER and frame is not None:
@@ -59,7 +86,7 @@ class _OverlayExecutor(Executor):
 class TandemEngine(QObject):
     """Runs Tandem's async brain, voice VAD loop, and live mode off the GUI thread."""
 
-    state_changed = Signal(str)  # Idle | Listening | Thinking | Working | Waiting | Paused | Done | Error
+    state_changed = Signal(str)  # Idle | Listening | Asleep | Thinking | Working | Waiting | Paused | Done | Error
     log_line = Signal(str)
     transcript_updated = Signal(str)
     mic_level = Signal(float)
@@ -70,6 +97,7 @@ class TandemEngine(QObject):
     voice_toggled = Signal(bool)
     live_toggled = Signal(bool)
     task_driving = Signal(bool)
+    help_requested = Signal()
     models_discovered = Signal(list, list)  # planner_models, live_models
     error_occurred = Signal(str)
 
@@ -82,6 +110,7 @@ class TandemEngine(QObject):
 
         self._killswitch = KillSwitch()
         self._monitor: UserInputMonitor | None = None
+        self._warned_no_stop_key = False
         self._live_backend = None
         self._active_task: asyncio.Task | None = None
         self._voice_task: asyncio.Task | None = None
@@ -91,7 +120,26 @@ class TandemEngine(QObject):
         self._active_brain: Brain | None = None
         self._voice_on = False
         self._live_on = False
-        self._tts_mute_until = 0.0
+        self._speaker = Speaker()
+        self._handsfree = HandsFree(
+            corrections=dict(self.prefs.get("voice_corrections") or {}), asleep=bool(os.environ.get("TANDEM_START_ASLEEP"))
+        )
+        self._last_intent: Intent | None = None  # what "again" does, unless the last command was a click
+        self._last_plan: Plan | None = None  # that click
+        self._marks = Marks(large=bool(self.prefs.get("large_ui")))
+        self._pointing = Pointing(self._marks.show)
+        self._scroll_speed: int | None = None  # index into SCROLL_SPEEDS while scrolling
+        self._typed: list[int] = []  # characters in each thing we typed into the window below
+        self._typed_pid = 0
+        # A local action that is still running on another thread asks this, not
+        # the kill switch: the next command switches that one back on.
+        self._cut_off = threading.Event()
+        self._task_began = 0.0
+        self._acting = 0  # more than 0 while a local action is using the mouse or keyboard
+        self._live_held_at: float | None = None  # when the user told Live mode to stop
+        self._live_player: AudioStreamPlayer | None = None
+        self._live_said = ""  # what its voice said last
+        self._last_result = ("done", "")  # how the last task ended
 
         # Also write every engine log line to ~/.local/share/tandem/app.log
         self._app_log = Path.home() / ".local" / "share" / "tandem" / "app.log"
@@ -119,6 +167,12 @@ class TandemEngine(QObject):
                 self._active_brain.interrupt(f"user {kind}")
                 self.log_line.emit(f"Paused: you took over ({kind})")
                 self.state_changed.emit("Paused")
+            elif self._acting and not self._confirm_futs and time.monotonic() - self._task_began > 0.25:
+                # Not while a question is open: they may be reaching for its buttons.
+                self._cut()
+                self._loop.call_soon_threadsafe(self._hold_live)
+                self.log_line.emit(f"Stopped: you took over ({kind})")
+                self.state_changed.emit("Paused")
 
         def on_kill() -> None:
             self.log_line.emit("KILL SWITCH: Esc pressed twice — stopping everything!")
@@ -134,7 +188,15 @@ class TandemEngine(QObject):
         return self._live_backend
 
     def update_prefs(self, prefs: dict[str, Any]) -> None:
+        autostart = bool(prefs.get("start_asleep", False))
+        if "start_asleep" in prefs and autostart != bool(self.prefs.get("start_asleep", False)):
+            try:
+                set_autostart(autostart, self.log_line.emit)
+            except (SetupError, OSError) as exc:
+                self._fail(f"Tandem will not start at login: {exc}")
         self.prefs.update(prefs)
+        self._handsfree.corrections = dict(self.prefs.get("voice_corrections") or {})
+        self._marks.large = bool(self.prefs.get("large_ui"))
 
     def _make_config(self) -> Config:
         cfg = load_config(
@@ -158,7 +220,7 @@ class TandemEngine(QObject):
         text = (text or "").strip()
         if not text:
             return
-        asyncio.run_coroutine_threadsafe(self._run_text_coro(text), self._loop)
+        asyncio.run_coroutine_threadsafe(self._on_typed(text), self._loop)
 
     def toggle_voice(self, enable: bool | None = None) -> None:
         target = (not self._voice_on) if enable is None else bool(enable)
@@ -168,8 +230,38 @@ class TandemEngine(QObject):
         target = (not self._live_on) if enable is None else bool(enable)
         asyncio.run_coroutine_threadsafe(self._set_live(target), self._loop)
 
-    def stop_all(self) -> None:
+    def wake(self) -> None:
+        def _wake() -> None:
+            if self._handsfree.asleep:
+                self._handsfree.asleep = False
+                self._show_resting_state()
+
+        self._loop.call_soon_threadsafe(_wake)
+
+    def _cut(self) -> None:
+        """Stop input that is already on its way out. Any thread may call this."""
         self._killswitch.trigger("stop")
+        self._cut_off.set()
+
+    @contextmanager
+    def _using_hands(self):
+        """While this is open, touching the mouse or keyboard ends the task."""
+        self._acting += 1
+        try:
+            yield
+        finally:
+            self._acting -= 1
+
+    def _hold_live(self) -> None:
+        """Keep Live mode still and quiet until the user speaks to it again.
+        Otherwise the model carries on with its next step a second later."""
+        if self._live_on:
+            self._live_held_at = time.monotonic()
+            if self._live_player is not None:
+                self._live_player.hush()
+
+    def stop_all(self) -> None:
+        self._cut()
         asyncio.run_coroutine_threadsafe(self._stop_all_coro(), self._loop)
 
     def fetch_models(self) -> None:
@@ -201,6 +293,9 @@ class TandemEngine(QObject):
             fut.result(timeout=2.0)
         except Exception:
             pass
+        self._marks.close()
+        for stt in ParakeetLocalTranscription._shared.values():
+            stt.close()
         if self._monitor is not None:
             self._monitor.stop()
         if self._live_backend is not None and hasattr(self._live_backend, "close"):
@@ -211,12 +306,30 @@ class TandemEngine(QObject):
         self._loop.call_soon_threadsafe(self._loop.stop)
 
     # ------------------------------------------------------------ task runner
-    async def _stop_all_coro(self) -> None:
-        for cid, fut in list(self._confirm_futs.items()):
+    def _resolve_confirms(self, approved: bool) -> None:
+        for fut in list(self._confirm_futs.values()):
             if not fut.done():
-                fut.set_result(False)
+                fut.set_result(approved)
         self._confirm_futs.clear()
         self.confirm_cleared.emit()
+
+    async def _stop_task(self) -> None:
+        """Stop what Tandem is doing but keep listening. The kill switch goes
+        first so input already on its way out is cut off."""
+        self._cut()
+        self._hold_live()
+        self._speaker.stop()
+        self._resolve_confirms(False)
+        t, self._active_task = self._active_task, None
+        if t is not None and not t.done():
+            t.cancel()
+            await asyncio.gather(t, return_exceptions=True)
+
+    async def _stop_all_coro(self) -> None:
+        self._speaker.stop()
+        self._pointing.hide()
+        self._handsfree.dictating = False
+        self._resolve_confirms(False)
 
         for attr in ("_active_task", "_voice_task", "_live_task"):
             t = getattr(self, attr)
@@ -242,74 +355,451 @@ class TandemEngine(QObject):
         self.mic_level.emit(0.0)
         self.state_changed.emit("Paused")
 
-    async def _run_text_coro(self, text: str) -> None:
+    async def _start_task(self, text: str, times: int = 1) -> asyncio.Task:
+        """Replace whatever is running with `text`."""
+        return await self._start(lambda: self._execute_times(text, times))
+
+    async def _start(self, make) -> asyncio.Task:
+        """Run a coroutine as the current task. Returns at once, so the
+        microphone keeps being heard while it works."""
+        self._cut_off.set()
         if self._active_task is not None and not self._active_task.done():
             self._active_task.cancel()
             await asyncio.gather(self._active_task, return_exceptions=True)
+        self._cut_off = threading.Event()
         self._killswitch.reset()
-        self._active_task = asyncio.create_task(self._execute_task(text))
+        if self.prefs.get("mode") == "drive":
+            await asyncio.to_thread(focus_last_window)
+        self._task_began = time.monotonic()
+        task = asyncio.create_task(make())
+        self._active_task = task
+        task.add_done_callback(self._task_finished)
+        return task
+
+    async def _execute_times(self, text: str, times: int) -> None:
+        for _ in range(times):
+            if self._killswitch.stopped:
+                return
+            await self._execute_task(text)
+
+    async def _run_text_coro(self, text: str) -> None:
+        task = await self._start_task(text)
+        await asyncio.gather(task, return_exceptions=True)
+
+    def _task_finished(self, task: asyncio.Task) -> None:
+        if not task.cancelled() and task.exception() is not None:
+            self._fail(f"{type(task.exception()).__name__}: {task.exception()}")
+        if self._active_task is not task or not self._voice_on:
+            return
+        if not self.prefs.get("continuous_voice", True):
+            asyncio.ensure_future(self._set_voice(False), loop=self._loop)
+        else:
+            # Leave the result on screen for a moment, then show the mic is still open.
+            self._loop.call_later(1.5, self._show_resting_state)
+
+    @property
+    def _busy(self) -> bool:
+        return self._active_task is not None and not self._active_task.done()
+
+    def _show_resting_state(self) -> None:
+        if not self._busy and not self._confirm_futs:
+            self.state_changed.emit(self._resting_state())
+
+    def _resting_state(self) -> str:
+        if not (self._voice_on or self._live_on):
+            return "Idle"
+        if self._handsfree.asleep:
+            return "Asleep"
+        return "Dictating" if self._handsfree.dictating else "Listening"
+
+    def _announce(self, text: str) -> None:
+        """Say something to the user on screen, and aloud if they want speech."""
+        self.say_received.emit(text)
+        self.log_line.emit(f"Tandem: {text}")
+        if self.prefs.get("speak_replies"):
+            self._speaker.say(text)
+
+    # -------------------------------------------------------- what was asked
+    async def _on_typed(self, text: str) -> None:
+        # Typing is deliberate: it works while asleep, and replaces a running task.
+        asleep, self._handsfree.asleep = self._handsfree.asleep, False
         try:
-            await self._active_task
-        except asyncio.CancelledError:
-            pass
+            intent = self._handsfree.route(
+                text, confirming=bool(self._confirm_futs), scrolling=self._scroll_speed is not None
+            )
+        finally:
+            self._handsfree.asleep = asleep
+        await self._act_on(intent)
+
+    async def _on_heard(self, transcript: str) -> None:
+        if not transcript:
+            self._show_resting_state()
+            return
+        intent = self._handsfree.route(
+            transcript,
+            busy=self._busy,
+            confirming=bool(self._confirm_futs),
+            scrolling=self._scroll_speed is not None,
+        )
+        if self._handsfree.asleep and intent.kind != "wake":
+            return  # never show or log what is said while asleep
+        self.transcript_updated.emit(transcript)
+        if intent.kind == "type" or intent.text.lower().startswith("type "):
+            self.log_line.emit(f"Heard: {len(transcript)} characters to type")  # the log is a file on disk
+        else:
+            self.log_line.emit(f"Heard: {transcript!r}" + (f" ({intent.text})" if intent.kind == "ignore" else ""))
+        await self._act_on(intent)
+
+    async def _on_interrupt(self, transcript: str) -> None:
+        """Someone talks while Tandem does. Only "stop" gets through, and also at
+        the end of what was heard, where Tandem's own voice comes before it."""
+        said = clean(transcript)
+        if said not in STOP and said.split()[-1:] != ["stop"]:
+            return
+        live = self._live_player is not None and self._live_player.is_playing
+        own_word = re.search(r"\bstop\b", self._live_said if live else self._speaker.text, re.I)
+        self._speaker.stop()
+        if (self._busy or live) and not own_word:
+            await self._act_on(Intent("stop"))
+
+    async def _act_on(self, intent: Intent) -> None:
+        kind = intent.kind
+        if kind in {"command", "scroll", "type", "new_line"}:
+            self._last_intent, self._last_plan = intent, None
+        elif kind == "scratch":
+            self._last_intent = self._last_plan = None
+        if kind == "stop":
+            was_busy = self._busy
+            await self._stop_task()
+            self.state_changed.emit("Paused")
+            if not self._live_on:
+                self._announce("Stopped." if was_busy else "Nothing is running.")
+            self._loop.call_later(1.5, self._show_resting_state)
+        elif kind in {"yes", "no"}:
+            self._resolve_confirms(kind == "yes")
+        elif kind == "sleep":
+            await self._sleep()
+        elif kind == "wake":
+            self._handsfree.asleep = False
+            self._announce("Listening.")
+            self._show_resting_state()
+        elif kind == "mic_off":
+            self._announce("Microphone off.")
+            # Not awaited: we are inside the loop it cancels.
+            asyncio.create_task(self._set_live(False) if self._live_on else self._set_voice(False))
+        elif kind == "help":
+            self.help_requested.emit()
+            self._announce(HELP_SPOKEN)
+            self._show_resting_state()
+        elif kind == "repeat":
+            plan, last = self._last_plan, self._last_intent
+            if plan is not None:
+                await self._start(lambda: self._point_again(plan, intent.count))
+            elif last is None:
+                self._announce("There is nothing to repeat yet.")
+            elif last.kind == "command":
+                await self._start_task(last.text, intent.count)
+            elif last.kind == "type":
+                await self._start(lambda: self._dictate(last.text, intent.count))
+            elif last.kind == "new_line":
+                await self._start(lambda: self._new_line(last.count * intent.count))
+            else:
+                await self._act_on(last)
+        elif kind == "scroll":
+            await self._start(lambda: self._keep_scrolling(intent.text))
+        elif kind == "speed":
+            if self._scroll_speed is not None:
+                self._scroll_speed = max(0, min(len(SCROLL_SPEEDS) - 1, self._scroll_speed + intent.count))
+        elif kind in {"dictate", "end_dictation"}:
+            self._handsfree.dictating = kind == "dictate"
+            self._typed.clear()
+            self._announce('Dictating. Say "stop dictation" when you are done.' if kind == "dictate" else "Done dictating.")
+            self._show_resting_state()
+        elif kind == "type":
+            await self._start(lambda: self._dictate(intent.text))
+        elif kind == "new_line":
+            await self._start(lambda: self._new_line(intent.count))
+        elif kind == "scratch":
+            await self._start(self._scratch)
+        elif kind == "command":
+            await self._start_task(intent.text)
+        elif not self._busy:
+            self._show_resting_state()
+
+    # ------------------------------------------------- hands-free actions
+    def _hands(self) -> tuple[Any, Executor]:
+        """(backend, executor) for the current mode."""
+        live = self.prefs.get("mode", "dry-run") == "drive"
+        backend = self._get_live_backend() if live else DryRunBackend()
+        return backend, Executor(backend, SessionClock(), self._killswitch, live=live)
+
+    async def _post(self, events: list[OSEvent], done: str) -> bool:
+        backend, ex = self._hands()
+        with self._using_hands():
+            error = await ex.post(events)
+        if self._killswitch.stopped:
+            return False  # whoever stopped it reports that
+        if error:
+            self._fail(error)
+            return False
+        prefix = "[dry-run] " if isinstance(backend, DryRunBackend) else ""
+        self.log_line.emit(f"Instant: {prefix}{done}")
+        self.state_changed.emit("Done")
+        return True
+
+    def _fail(self, message: str) -> None:
+        self._last_result = ("failed", message)
+        self.log_line.emit(f"Error: {message}")
+        self.error_occurred.emit(message)
+        self.state_changed.emit("Error")
+        if self.prefs.get("speak_replies"):
+            self._speaker.say(message[:160])
+
+    async def _point(self, text: str) -> bool:
+        """Numbers, grid and click-by-name. False if `text` is about something else."""
+        plan: Plan | None = await asyncio.to_thread(self._pointing.plan, text)
+        if plan is None:
+            return False
+        events = plan.events()
+        if not events:
+            if plan.say:
+                self._announce(plan.say)
+            self.log_line.emit(f"Instant: {plan.summary}")
+            self.state_changed.emit("Done" if plan.ok else "Error")
+            return True
+        if risky_control(plan.about):
+            if not await self._ask(f'click "{plan.about}"', "this may not be undoable"):
+                self.log_line.emit(f"Left alone: {plan.about}")
+                self.state_changed.emit("Paused")
+                return True
+            # Answering takes a while, and the button may have moved meanwhile.
+            plan = await asyncio.to_thread(self._pointing.again, plan)
+        await self._click(plan)
+        return True
+
+    async def _click(self, plan: Plan) -> bool:
+        if not plan.ok:
+            self._announce(plan.say)
+            self.state_changed.emit("Error")
+            return False
+        self._last_plan = plan
+        self._typed.clear()  # the click may have moved the caret
+        done = await self._post(plan.events(), plan.summary)
+        await self._renumber()
+        return done
+
+    async def _point_again(self, plan: Plan, times: int) -> None:
+        if risky_control(plan.about) and not await self._ask(f'click "{plan.about}" again', "this may not be undoable"):
+            self.state_changed.emit("Paused")
+            return
+        with self._using_hands():
+            for _ in range(times):
+                if not await self._click(await asyncio.to_thread(self._pointing.again, plan)):
+                    return
+                await asyncio.sleep(0.15)
+
+    async def _renumber(self) -> None:
+        """With "always show numbers", number whatever the last action led to."""
+        if self._pointing.keep and not self._killswitch.stopped:
+            await asyncio.sleep(0.7)
+            await asyncio.to_thread(self._pointing.refresh)
+
+    async def _keep_scrolling(self, direction: str) -> None:
+        _, ex = self._hands()
+        dx, dy = {"down": (0, -1), "up": (0, 1), "left": (1, 0), "right": (-1, 0)}[direction]
+        self._pointing.hide()
+        await self._aim_at_window(ex)
+        self._scroll_speed = 2
+        self.state_changed.emit("Working")
+        self.log_line.emit(f'Instant: scrolling {direction}, say "stop", "faster" or "slower"')
+        end = time.monotonic() + MAX_SCROLL_S
+        try:
+            with self._using_hands():
+                while time.monotonic() < end and not self._killswitch.stopped:
+                    error = await ex.post([OSEvent("scroll", dx=dx, dy=dy)])
+                    if error and not self._killswitch.stopped:
+                        self._fail(error)
+                        return
+                    await asyncio.sleep(SCROLL_SPEEDS[self._scroll_speed])
+            self.state_changed.emit("Paused" if self._killswitch.stopped else "Done")
+        finally:
+            self._scroll_speed = None
+
+    async def _aim_at_window(self, ex: Executor) -> None:
+        """Scrolling goes to whatever is under the pointer, and someone who works
+        by voice may have left it on another window or screen."""
+        win, at = await asyncio.to_thread(lambda: (active_window_info(), cursor_position()))
+        if win and not (win.x <= at[0] < win.x + win.w and win.y <= at[1] < win.y + win.h):
+            await ex.post([OSEvent("mouse_move", win.x + win.w / 2, win.y + win.h / 2)])
+
+    @staticmethod
+    def _focused_pid() -> int:
+        win = active_window_info()
+        return win.pid if win else 0
+
+    def _remember_typing(self, text: str) -> None:
+        # Marks that combine with the letter before them go with it.
+        shown = sum(1 for c in text if not unicodedata.combining(c) and c not in "\u200d\ufe0f")
+        pid = self._focused_pid()
+        if pid != self._typed_pid:
+            self._typed.clear()
+        self._typed_pid = pid
+        self._typed.append(shown)
+
+    def _typing_continues(self) -> bool:
+        return bool(self._typed) and self._typed_pid == self._focused_pid()
+
+    async def _dictate(self, text: str, times: int = 1) -> None:
+        for _ in range(times):
+            piece = f" {text}" if self._typing_continues() else text
+            if not await self._post([OSEvent("unicode", text=piece)], f"typed {len(piece)} characters"):
+                return
+            self._remember_typing(piece)
+
+    async def _new_line(self, count: int) -> None:
+        # Shift+Enter starts a line in chat boxes too, where Enter would send.
+        cmd = parse_line("press shift+return")
+        await self._post(plan_events(cmd, None, HeldState()) * count, "new line")
+        self._typed.clear()
+
+    async def _scratch(self) -> None:
+        if not self._typing_continues():
+            self._announce('I can only take back what I just typed here. Try "undo that".')
+            self.state_changed.emit("Done")
+            return
+        count = self._typed.pop()
+        cmd = parse_line("press backspace")
+        await self._post(plan_events(cmd, None, HeldState()) * min(count, 2000), "took that back")
+
+    async def _sleep(self) -> None:
+        await self._stop_task()
+        self._pointing.hide()
+        self._handsfree.dictating = False
+        listening, local = self._voice_on or self._live_on, self._local_stt()
+        if listening and local is None:
+            # Waiting for a wake phrase with a cloud recogniser would stream the room to it.
+            self._announce(
+                "I can only sleep with the offline speech model, so I am still listening. "
+                "Install it with: tandem voice-setup. Or say: turn off the microphone."
+            )
+            self._show_resting_state()
+            return
+        if self._live_on:
+            # Live mode sends the room to its provider, so nobody sleeps in it.
+            asyncio.create_task(self._sleep_from_live())  # not awaited: Live may be what called us
+            return
+        if listening:
+            try:
+                await local.warm()
+            except Exception as exc:  # asleep, it could never be woken by voice
+                self._announce(f"The offline speech model does not work, so I am still listening. {exc}")
+                self._show_resting_state()
+                return
+        self._handsfree.asleep = True
+        self._announce('Asleep. Say "wake up" when you need me.')
+        self.state_changed.emit("Asleep" if self._voice_on else "Idle")
+
+    async def _sleep_from_live(self) -> None:
+        await self._set_live(False)
+        await self._set_voice(True)
+        await self._sleep()
+
+    @staticmethod
+    def _local_stt() -> STT | None:
+        return ParakeetLocalTranscription.shared() if ParakeetLocalTranscription.is_available() else None
 
     async def _confirm_ui(self, cmd, verdict) -> bool:
+        return await self._ask(await asyncio.to_thread(self._describe, cmd), verdict.reason or "")
+
+    def _describe(self, cmd) -> str:
+        """The action in words. "click 412 300" tells nobody what they are agreeing to."""
+        frame = self._capturer.ring.newest() if self._capturer is not None else None
+        if cmd.verb in {"click", "double"} and frame is not None:
+            named = cmd.control or self._control_name(cmd, frame)
+            if named:
+                return f'{cmd.verb.replace("double", "double click")} "{sanitize_untrusted(named)[:60]}"'
+        return cmd.raw
+
+    @staticmethod
+    def _control_name(cmd, frame) -> str:
+        try:
+            t = intended_control(*Mapping.for_frame(frame).to_global(cmd.args["x"], cmd.args["y"]))
+        except Exception:
+            return ""
+        return t.name if t is not None else ""
+
+    async def _ask(self, action: str, why: str = "") -> bool:
+        """Ask before `action`. Silence means no."""
         cid = f"cfm_{int(time.monotonic() * 1000)}"
         fut = self._loop.create_future()
         self._confirm_futs[cid] = fut
         self.state_changed.emit("Waiting")
-        summary = f"{cmd.raw} — {verdict.reason or 'requires confirmation'}"
-        self.confirm_needed.emit(cid, summary, 30)
+        seconds = max(10, int(self.prefs.get("confirm_timeout_s", 60)))
+        self.confirm_needed.emit(cid, f"{action} — {why}" if why else action, seconds)
+        if self.prefs.get("speak_replies"):
+            self._speaker.say(f'Should I {action}? Say "confirm" or "no".')
         try:
-            approved = await asyncio.wait_for(fut, timeout=30.0)
+            approved = await asyncio.wait_for(fut, timeout=seconds)
         except TimeoutError:
             approved = False
+            self._announce("No answer, so I did not do it.")
         finally:
             self._confirm_futs.pop(cid, None)
             self.confirm_cleared.emit()
             self.state_changed.emit("Working")
+        if approved and self.prefs.get("mode") == "drive":
+            await asyncio.to_thread(focus_last_window)  # answering with a button or key moved the focus to us
         return bool(approved)
 
     async def _execute_task(self, text: str) -> None:
         live_mode = self.prefs.get("mode", "dry-run") == "drive"
         dry_run = not live_mode
-
-        # Keep the hovering glass pill visible while thinking & acting so the
-        # user sees the animated status; only hide if explicitly enabled AND
-        # the user hasn't disabled auto-hide (default off for the sleek pill).
-        if live_mode:
-            focus_last_window()
-            await asyncio.sleep(0.08)
+        if live_mode and self._monitor is not None and self._monitor.error and not self._warned_no_stop_key:
+            self._warned_no_stop_key = True
+            self._announce("Esc twice and touching the mouse cannot stop me on this computer yet. "
+                           'To fix it, run: tandem doctor. Until then, say "stop".')
 
         await self._execute_task_inner(text, live_mode=live_mode, dry_run=dry_run)
 
     async def _execute_task_inner(self, text: str, *, live_mode: bool, dry_run: bool) -> None:
         # 1. Try instant offline local command first (<15 ms, zero API cost!)
         if self.prefs.get("local_commands", True):
-            low = text.strip().lower().rstrip(".!?")
-            if low in {"stop", "cancel", "stop listening", "pause"}:
-                self.log_line.emit(f"Command: {text} -> stopping")
-                await self._stop_all_coro()
+            if await self._point(text):
+                return
+            self._pointing.hide()  # whatever comes next, those numbers are out of date
+            if text.lower().startswith("type ") and DENY_TEXT.search(text) and not await self._ask(text, "this looks like a dangerous command"):
+                self.state_changed.emit("Paused")
                 return
             backend = self._get_live_backend() if live_mode else DryRunBackend()
-            local_res = try_local_command(text, backend, dry_run=dry_run)
+            cut_off = self._cut_off
+            hands = Stoppable(backend, lambda: cut_off.is_set() or self._killswitch.stopped)
+            try:
+                with self._using_hands():
+                    if text.lower().startswith("scroll ") and live_mode:
+                        await self._aim_at_window(self._hands()[1])
+                    local_res = await asyncio.to_thread(try_local_command, text, hands, dry_run=dry_run)
+            except Stopped:
+                self._typed.clear()
+                self.state_changed.emit("Paused")
+                return
             if local_res.matched:
+                self._typed.clear()
                 if local_res.error:
-                    self.log_line.emit(f"Local error: {local_res.error}")
-                    self.error_occurred.emit(local_res.error)
-                    self.state_changed.emit("Error")
+                    self._fail(local_res.error)
                 else:
+                    if local_res.typed:
+                        self._remember_typing(local_res.typed)
                     self.log_line.emit(f"Instant: {local_res.summary}")
-                    self.state_changed.emit("Done")
+                    self._last_result = ("done", local_res.summary)
+                    self.state_changed.emit("Paused" if self._killswitch.stopped else "Done")
+                    await self._renumber()
                 return
 
         # 2. Full Tandem streaming vision + planner brain
         cfg = self._make_config()
         if live_mode and split_spec(cfg.provider)[0] == "fake":
             msg = "Demo model only runs in Dry-run mode. Pick a real model in Settings for Drive mode."
-            self.log_line.emit(msg)
-            self.error_occurred.emit(msg)
-            self.state_changed.emit("Error")
+            self._fail(msg)
             return
 
         self.state_changed.emit("Thinking")
@@ -341,6 +831,7 @@ class TandemEngine(QObject):
                 max_edge=cfg.max_edge,
                 jpeg_quality=cfg.jpeg_quality,
                 gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
+                display_picker=(lambda: pick_display(0)) if cfg.display == 0 else None,
             )
             self._capturer = capturer
             capturer.start()
@@ -363,16 +854,13 @@ class TandemEngine(QObject):
                 mode=cfg.risk_check,
                 confirm=self._confirm_ui,
                 live=live_mode,
+                control_at=self._control_name if live_mode else None,
             )
 
             def printer(msg: str) -> None:
                 self.log_line.emit(msg)
                 if msg.startswith("say: "):
-                    spoken = msg[5:].strip()
-                    self.say_received.emit(spoken)
-                    if self.prefs.get("speak_replies"):
-                        self._tts_mute_until = time.monotonic() + max(1.4, len(spoken) * 0.075)
-                        speak_text(spoken)
+                    self._announce(msg[5:].strip().strip('"'))
 
             brain = Brain(
                 provider=provider,
@@ -389,13 +877,15 @@ class TandemEngine(QObject):
                 ax_chain=element_chain,
                 active_window=active_window,
                 user_idle=(self._monitor.idle_for if self._monitor else None),
+                controls=Controls() if sys.platform != "darwin" else None,
                 config=BrainConfig(
-                    max_turns=cfg.max_turns,
-                    max_seconds=cfg.max_seconds,
+                    max_turns=cfg.turns_for(live_mode),
+                    max_seconds=cfg.seconds_for(live_mode),
                     max_tokens=cfg.max_tokens,
                     frames_per_turn=cfg.frames_per_turn,
                     app_response_timeout_s=cfg.app_response_timeout_s,
                     coordinate_space=cfg.coordinate_space,
+                    tool_calls=cfg.tool_calls,
                     incognito_shield=bool(self.prefs.get("incognito_shield", cfg.incognito_shield)),
                     dry_run=dry_run,
                     show_events=False,
@@ -405,20 +895,18 @@ class TandemEngine(QObject):
             res = await brain.run(text)
             summary = res.summary or res.error or res.status
             self.log_line.emit(f"Result ({res.status}): {summary}")
-            if res.status in {"done", "max_turns"} or (dry_run and res.status == "unverified"):
+            self._last_result = (res.status, summary)
+            if res.status == "done" or (dry_run and res.status in {"max_turns", "unverified"}):
                 self.state_changed.emit("Done")
             elif res.status in {"stopped", "interrupted"}:
                 self.state_changed.emit("Paused")
             else:
-                self.state_changed.emit("Error")
+                self._fail(summary)
         except asyncio.CancelledError:
             self.state_changed.emit("Paused")
             raise
         except Exception as exc:
-            err = f"{type(exc).__name__}: {exc}"
-            self.log_line.emit(f"Error: {err}")
-            self.error_occurred.emit(err)
-            self.state_changed.emit("Error")
+            self._fail(f"{type(exc).__name__}: {exc}")
         finally:
             self._active_brain = None
             if executor is not None:
@@ -451,108 +939,94 @@ class TandemEngine(QObject):
 
     async def _voice_loop(self) -> None:
         cfg = self._make_config()
+        local = self._local_stt()
         try:
             stt = make_stt(cfg.stt, cfg)
-        except Exception as exc:
-            self.error_occurred.emit(f"STT setup failed: {exc}")
-            self._voice_on = False
-            self.voice_toggled.emit(False)
-            self.state_changed.emit("Error")
-            return
-
-        vad = EnergyVAD(rate=16000, margin_db=10.0, min_db=-46.0, start_ms=90, hangover_ms=900, noise_db=-52.0)
-        self.log_line.emit(f"Listening ({stt.name}) — speak naturally")
-        self.state_changed.emit("Listening")
-
-        utterance_q: asyncio.Queue[tuple[bytes, int] | None] = asyncio.Queue(maxsize=4)
-        busy = False
-
-        async def _mic_reader() -> None:
-            try:
-                async for chunk, rate in mic_chunks(rate=16000, chunk_ms=30):
-                    if not self._voice_on:
-                        break
-                    # Continuously drain PipeWire while busy/speaking so stale audio never queues up!
-                    if (
-                        busy
-                        or (self._active_task is not None and not self._active_task.done())
-                        or time.monotonic() < self._tts_mute_until
-                    ):
-                        vad.reset()
-                        self.mic_level.emit(0.0)
-                        continue
-                    self.mic_level.emit(pcm_rms(chunk))
-                    events = vad.feed(chunk)
-                    utterance = next((ev.pcm for ev in events if ev.kind == "end" and ev.pcm), None)
-                    if utterance is None:
-                        continue
-                    # Drop ultra-short clicks/pops (<320ms) or silent glitches before hitting STT
-                    if len(utterance) < int(rate * 2 * 0.32) or pcm_rms(utterance) < 0.010:
-                        continue
-                    if utterance_q.full():
-                        try:
-                            utterance_q.get_nowait()
-                        except asyncio.QueueEmpty:
-                            pass
-                    await utterance_q.put((utterance, rate))
-            except asyncio.CancelledError:
-                pass
-            except Exception as exc:
-                self.log_line.emit(f"Mic error: {exc}")
-                self.error_occurred.emit(str(exc))
-                self.state_changed.emit("Error")
-            finally:
-                try:
-                    utterance_q.put_nowait(None)
-                except asyncio.QueueFull:
-                    pass
-
-        reader_task = asyncio.create_task(_mic_reader())
-        try:
-            while self._voice_on:
-                item = await utterance_q.get()
-                if item is None or not self._voice_on:
-                    break
-                utterance, rate = item
-                busy = True
-                self.state_changed.emit("Thinking")
-                try:
-                    transcript = await stt.transcribe(utterance, rate)
-                except Exception as exc:
-                    self.log_line.emit(f"Transcription error: {exc}")
-                    self.error_occurred.emit(str(exc))
-                    busy = False
-                    self.state_changed.emit("Listening")
-                    continue
-                transcript = transcript.strip()
-                if not transcript:
-                    busy = False
-                    self.state_changed.emit("Listening")
-                    continue
-                self.transcript_updated.emit(transcript)
-                self.log_line.emit(f"Heard: {transcript!r}")
-                if transcript.lower().rstrip(".!?") in {"stop listening", "mute mic", "turn off mic"}:
-                    self.log_line.emit("Voice turned off by spoken command.")
-                    break
-                await self._run_text_coro(transcript)
-                # Brief cool-down so any trailing TTS / click noise finishes before re-arming VAD
-                await asyncio.sleep(0.15)
-                busy = False
-                if not self.prefs.get("continuous_voice", True):
-                    break
-                if self._voice_on:
-                    self.state_changed.emit("Listening")
+            listener = self._make_listener(stt, local)
+            if local is not None:
+                # Load it now: it answers when the cloud fails, and while asleep.
+                asyncio.create_task(self._warm(local))
+            if self._handsfree.asleep and local is None:
+                self._handsfree.asleep = False
+            self.log_line.emit(f"Listening ({stt.name}) — speak naturally")
+            self.state_changed.emit(self._resting_state())
+            await listener.run()
         except asyncio.CancelledError:
             pass
+        except Exception as exc:
+            self.error_occurred.emit(f"Voice failed: {exc}")
+            self.log_line.emit(f"Voice failed: {type(exc).__name__}: {exc}")
         finally:
-            reader_task.cancel()
-            await asyncio.gather(reader_task, return_exceptions=True)
             self._voice_on = False
             self.voice_toggled.emit(False)
             self.mic_level.emit(0.0)
             self.state_changed.emit("Idle")
 
+    async def _warm(self, stt: ParakeetLocalTranscription) -> None:
+        try:
+            await stt.warm()
+        except Exception as exc:
+            self.log_line.emit(f"Offline speech model did not load: {exc}")
+            if self._handsfree.asleep:
+                self._handsfree.asleep = False
+                self._announce("The offline speech model does not work, so I cannot sleep. I am listening.")
+                self._show_resting_state()
+
+    def _make_listener(self, stt: STT, local: STT | None) -> Listener:
+        def problem(message: str) -> None:
+            self.log_line.emit(message)
+            self.error_occurred.emit(message)
+
+        def transcribing() -> None:
+            if not self._busy and not self._confirm_futs and not self._handsfree.asleep:
+                self.state_changed.emit("Thinking")
+
+        def end_silence_ms() -> int:
+            patience = int(self.prefs.get("end_silence_ms", 900))
+            # "Stop" should not wait out the pause a whole sentence needs, but
+            # someone who chose a longer pause still needs part of it.
+            return max(450, patience // 2) if self._busy else patience
+
+        return Listener(
+            # "Stop" and "confirm" must not wait for a network, or need one.
+            lambda: local if local is not None and (self._handsfree.asleep or self._busy or self._confirm_futs) else stt,
+            self._on_heard,
+            fallback=local,
+            speaking=lambda: self._speaker.speaking,
+            on_interrupt=self._on_interrupt,
+            end_silence_ms=end_silence_ms,
+            on_level=self.mic_level.emit,
+            on_transcribing=transcribing,
+            on_problem=problem,
+        )
+
     # ------------------------------------------------------ realtime live mode
+    def _live_control_listener(self, cfg: Config, voice_playing) -> Listener | None:
+        """The ear for words that must work whatever the realtime model does:
+        "stop", "confirm", "no", "go to sleep" and "turn off the microphone"."""
+        local = self._local_stt()
+        try:
+            stt = local or make_stt(cfg.stt, cfg)
+        except Exception as exc:
+            self.log_line.emit(f"No spoken stop in Live mode: {exc}")
+            return None
+
+        async def heard(transcript: str) -> None:
+            intent = self._handsfree.route(transcript, busy=True, confirming=bool(self._confirm_futs))
+            if intent.kind in {"stop", "yes", "no", "sleep", "mic_off"}:
+                self.log_line.emit(f"Heard: {transcript!r}")
+                await self._act_on(intent)
+
+        return Listener(
+            lambda: stt,
+            heard,
+            fallback=local,
+            speaking=lambda: voice_playing() or self._speaker.speaking,
+            on_interrupt=self._on_interrupt,
+            end_silence_ms=lambda: 450,
+            on_problem=self.log_line.emit,
+        )
+
     async def _set_live(self, enable: bool) -> None:
         if enable and self._voice_on:
             await self._set_voice(False)
@@ -568,6 +1042,9 @@ class TandemEngine(QObject):
             return
         if self._live_on:
             return
+        self._handsfree.asleep = self._handsfree.dictating = False
+        self._live_held_at = None
+        self._killswitch.reset()  # an earlier stop would silently block every live action
         self._live_on = True
         self.live_toggled.emit(True)
         self._live_task = asyncio.create_task(self._live_loop())
@@ -599,9 +1076,14 @@ class TandemEngine(QObject):
         self._capturer = capturer
         capturer.start()
 
+        # Loaded on the first word, it would keep that first "stop" waiting.
+        local = self._local_stt()
+        warming = asyncio.create_task(self._warm(local)) if local is not None else None
         engine = self
-        player = AudioStreamPlayer(rate=24000, echo_tail_s=0.65).start()
+        player = self._live_player = AudioStreamPlayer(rate=24000, echo_tail_s=0.65).start()
+        speech = EnergyVAD(rate=16000, margin_db=10.0, min_db=-46.0, noise_db=-52.0)
         tool_busy = False
+        control_task: asyncio.Task | None = None
 
         class _LocalLiveSession:
             """Minimal Session adapter so LiveAgent runs locally inside the desktop app."""
@@ -613,7 +1095,8 @@ class TandemEngine(QObject):
                 self.mode = "drive" if live_mode else "dry-run"
                 self.state: dict = {}
                 self.current = None
-                self.job = None
+                self.job: asyncio.Task | None = None  # the delegated task
+                self.tasks = self
 
             async def emit(self, kind: str, **data) -> None:
                 if kind == "say" and data.get("text"):
@@ -624,6 +1107,8 @@ class TandemEngine(QObject):
                     text = str(data["text"]).strip()
                     if role == "user" and text:
                         engine.transcript_updated.emit(text)
+                    elif role == "agent":
+                        engine._live_said = text
                     if data.get("final") and text:
                         who = "You" if role == "user" else "Tandem"
                         engine.log_line.emit(f"{who}: {text}")
@@ -633,7 +1118,7 @@ class TandemEngine(QObject):
                     engine.state_changed.emit(str(data["label"]))
 
             async def emit_media(self, kind: int, payload: bytes) -> None:
-                if kind == 3 and payload:
+                if kind == 3 and payload and engine._live_held_at is None:
                     player.write(payload)
 
             async def label(self, value: str) -> None:
@@ -643,7 +1128,11 @@ class TandemEngine(QObject):
                 nonlocal tool_busy
                 from ..commands import parse_line
 
+                if engine._live_held_at is not None:
+                    return [f"skipped: {TOLD_TO_STOP}"]
                 tool_busy = True
+                if not engine._busy:
+                    engine._killswitch.reset()  # "stop" ended the previous action, not this one
                 try:
                     frame = ring.newest()
                     if not frame:
@@ -656,7 +1145,12 @@ class TandemEngine(QObject):
 
                     ex = _OverlayExecutor(exec_backend, clock, engine._killswitch, live=live_mode, on_target=on_target)
                     decider = get_decider("local", cfg)
-                    gate = SafetyGate(decider, confirm=engine._confirm_ui, live=live_mode)
+                    gate = SafetyGate(
+                        decider,
+                        confirm=engine._confirm_ui,
+                        live=live_mode,
+                        control_at=engine._control_name if live_mode else None,
+                    )
                     done: list[str] = []
                     for line in lines:
                         cmd = parse_line(line, width=frame.width, height=frame.height)
@@ -667,28 +1161,46 @@ class TandemEngine(QObject):
                         if v.action == "deny":
                             done.append(f"denied: {line}")
                             break
-                        r = await ex.execute(cmd, frame)
+                        with engine._using_hands():
+                            r = await ex.execute(cmd, frame)
                         if r.error:
                             done.append(f"error: {r.error}")
                             break
-                        engine.log_line.emit(f"Live act: {cmd.raw}")
+                        shown = f"type ({len(cmd.args['text'])} characters)" if cmd.verb == "type" else cmd.raw
+                        engine.log_line.emit(f"Live act: {shown}")
                         done.append(cmd.raw)
                     return done
                 finally:
                     tool_busy = False
 
             async def start(self, text: str) -> dict:
-                await engine._run_text_coro(text)
-                return {"task_id": 1, "title": text}
+                if engine._live_held_at is not None:
+                    raise ValueError(TOLD_TO_STOP)
+                self.job = await engine._start_task(text)
+                return {"task_id": 1, "title": text, "state": "running"}
+
+            def get(self, task_id: int) -> int:
+                return task_id
+
+            def list(self) -> list[int]:
+                return [1] if self.job is not None else []
+
+            def describe(self, task: int) -> dict:
+                if engine._busy:
+                    return {"state": "running"}
+                state, note = engine._last_result
+                return {"state": state, "notes": [note]}
 
             async def stop(self) -> None:
-                await engine._stop_all_coro()
+                await engine._stop_task()
 
         session = _LocalLiveSession()
         rt_backend = None
         agent = None
         try:
-            rt_kwargs: dict[str, Any] = {"silence_ms": cfg.live_silence_ms}
+            # Someone who asked for a longer pause needs it here too.
+            patience = int(self.prefs.get("end_silence_ms", 900))
+            rt_kwargs: dict[str, Any] = {"silence_ms": max(cfg.live_silence_ms, patience if patience > 900 else 0)}
             if split_spec(cfg.live_provider)[0] in {"openai-realtime", "realtime", "openai"}:
                 rt_kwargs["speak"] = bool(self.prefs.get("speak_replies", False))
             rt_backend = make_live_rt(cfg.live_provider, cfg, **rt_kwargs)
@@ -716,7 +1228,7 @@ class TandemEngine(QObject):
                 if frame is None:
                     return None
                 try:
-                    raw_els = await asyncio.wait_for(asyncio.to_thread(query_actionable_elements), timeout=0.35)
+                    raw_els = await asyncio.wait_for(asyncio.to_thread(query_actionable_elements), timeout=1.0)
                 except Exception:
                     return None
                 if not raw_els:
@@ -747,6 +1259,8 @@ class TandemEngine(QObject):
             # of browser/web UI (e.g. X.com Notifications vs system tray).
             resolver = Resolver(None if grounder is not None else ax_q, grounder, ring.newest, chooser=decider)
             agent = LiveAgent(session, rt_backend, resolver, decider)
+            if warming is not None:
+                await warming
             await agent.start()
             g_name = grounder.name if grounder else "none (AX only)"
             self.log_line.emit(
@@ -755,12 +1269,28 @@ class TandemEngine(QObject):
             )
             self.state_changed.emit("Listening")
 
+            control = self._live_control_listener(cfg, lambda: player.is_playing)
+            if control is not None:
+                control_task = asyncio.create_task(control.transcripts())
+
             async for chunk, rate in mic_chunks(rate=16000, chunk_ms=40):
                 if not self._live_on:
                     break
+                # The realtime model is deaf while its own tool runs, so "stop"
+                # and "confirm" need an ear that is not.
+                if control is not None:
+                    # Always when it costs nothing and sends nothing anywhere.
+                    if self._local_stt() is not None or tool_busy or self._busy or self._confirm_futs:
+                        control.feed(chunk, rate)
+                    else:
+                        control.vad.reset()
                 # Acoustic echo guard: mute desk mic while agent voice is playing
                 # (+ echo tail) or while a tool is running, so the realtime model
                 # NEVER hears its own speaker output and talks to itself.
+                if not player.is_playing:  # fed all along, so it knows how loud the room is
+                    began = any(ev.kind == "start" for ev in speech.feed(chunk))
+                    if began and self._live_held_at is not None and time.monotonic() - self._live_held_at > 0.7:
+                        self._live_held_at = None  # they are asking for something new
                 if player.is_playing or tool_busy:
                     self.mic_level.emit(0.0)
                     pcm24 = bytes(len(resample(chunk, rate, 24000)))
@@ -775,6 +1305,9 @@ class TandemEngine(QObject):
             self.error_occurred.emit(f"Live mode failed ({cfg.live_provider}): {exc}")
             self.state_changed.emit("Error")
         finally:
+            if control_task is not None:
+                control_task.cancel()
+            self._live_player = None
             await player.close()
             if agent is not None:
                 try:
