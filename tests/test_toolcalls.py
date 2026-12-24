@@ -6,9 +6,12 @@ from pathlib import Path
 
 import pytest
 
+from tandem.act.atspi import Reading, Target
 from tandem.act.executor import Executor
 from tandem.act.quartz import DryRunBackend
 from tandem.brain import Brain, BrainConfig
+from tandem.brain.controls import Controls
+from tandem.capture.displays import WindowInfo
 from tandem.capture.ring import FrameRing
 from tandem.clock import SessionClock
 from tandem.commands import Rejected, parse_line
@@ -60,6 +63,21 @@ def test_what_llama_server_really_sends(mock):
     assert lines_of(second, mock) == ["click 243 575 left\n"]
 
 
+def test_a_point_with_its_x_in_the_control_field_too_is_a_point():
+    """What Holo4-35B sent for a star that no list has, 16 turns in a row."""
+    assert as_line("click", {"control": 225, "x": 225, "y": 578}) == "click 225 578 left"
+    assert as_line("click", {"control": 225}) == "click #225 left", "a number alone is still a control, and refused if there is none"
+    assert as_line("click", {"control": 7, "x": 225, "y": 578}) == "click #7 left"
+
+
+@pytest.mark.parametrize("keys,line", [
+    ('["ctrl", "a"]', "press ctrl+a"),  # what Holo4-35B sent, 14 turns in a row
+    (["ctrl", "shift", "t"], "press ctrl+shift+t"), (["enter"], "press enter"), ("ctrl+a", "press ctrl+a"), ("[", "press ["),
+])
+def test_keys_may_come_as_a_list(keys, line):
+    assert as_line("press", {"keys": keys}) == line
+
+
 def test_the_tools_go_out_with_the_request_and_only_when_asked_for(mock):
     seen = mock(lambda r: sse(deltas(begin(0, "done", '{"summary": "ok"}'))))
     p = OpenAICompatibleProvider("qwen3.5-4b", None, "http://localhost:1/v1")
@@ -71,7 +89,9 @@ def test_the_tools_go_out_with_the_request_and_only_when_asked_for(mock):
     asyncio.run(go())
     first, second = (json.loads(r.content) for r in seen)
     assert [t["function"]["name"] for t in first["tools"]] == [t.name for t in TOOLS] and first["parallel_tool_calls"]
-    assert "tools" not in second
+    assert first["temperature"] == 0.8 and "tool_choice" not in first
+    assert first["chat_template_kwargs"] == {"preserve_thinking": False} and "chat_template_kwargs" not in second
+    assert "tools" not in second and second["temperature"] == 0.2, "other models as before"
 
 
 def test_a_model_that_writes_lines_anyway_is_still_heard(mock):
@@ -105,11 +125,13 @@ def test_a_call_with_something_missing_is_refused(name, args):
 DISPLAY = DisplayGeometry(1, 0, 0, 2000, 1000, 1.0)
 
 
-def run(mock, replies, model="northcua-nano", **cfg):
+def run(mock, replies, model="northcua-nano", between=None, controls=None, **cfg):
     bodies = []
 
     def answer(request):
         bodies.append(json.loads(request.content))
+        if between:
+            between(brain, len(bodies))
         return sse(replies[min(len(bodies), len(replies)) - 1])
 
     mock(answer)
@@ -118,7 +140,7 @@ def run(mock, replies, model="northcua-nano", **cfg):
     decider = FakeDecider({"risk": 0, "step_done": 0.9})
     brain = Brain(provider=OpenAICompatibleProvider(model, None, "http://localhost:1/v1"), decider=decider, ring=ring,
                   executor=Executor(backend, clock, ks), gate=SafetyGate(decider), clock=clock, killswitch=ks,
-                  config=BrainConfig(max_turns=3, **cfg), printer=lambda m: None)
+                  controls=controls, config=BrainConfig(**{"max_turns": 3, "app_response_timeout_s": 0.02, **cfg}), printer=lambda m: None)
     result = asyncio.run(brain.run("t"))
     return result, bodies, [e for e in backend.posted if e.kind == "mouse_down"]
 
@@ -137,7 +159,7 @@ def test_a_call_lands_where_the_grid_says(mock):
 @pytest.mark.parametrize("first", [begin(0, "click", '{"x": 5}'), begin(0, "left_click", '{"x": 5, "y": 5}'), begin(0, "click", '{"x": 5')])
 def test_nothing_runs_after_a_call_that_was_refused(mock, first):
     _, bodies, _ = run(mock, [deltas(first, begin(1, "type", '{"text": "secret"}'), begin(2, "press", '{"keys": "return"}')), DONE])
-    told = bodies[1]["messages"][1]["content"][-1]["text"]
+    told = bodies[1]["messages"][-1]["content"][-1]["text"]
     assert "secret" not in told.split("Feedback")[0], "typed into whatever had the focus"
     assert "There is no tool" in told or "click needs X Y" in told
 
@@ -158,3 +180,91 @@ def test_a_provider_that_cannot_call_tools_is_left_alone(monkeypatch):
     assert not use_tools(get_provider("fake:demo", Config()), "on")
     with pytest.raises(ValueError):
         use_tools(None, "maybe")
+
+
+def pictures(message):
+    return sum(p["type"] == "image_url" for p in message["content"]) if isinstance(message["content"], list) else 0
+
+
+def words(message):
+    return message["content"] if isinstance(message["content"], str) else "".join(p.get("text", "") for p in message["content"])
+
+
+def clicks(n):
+    return [deltas(begin(0, "click", json.dumps({"x": 100 + 9 * i, "y": 100})), begin(1, "wait", '{"ms": 1}')) for i in range(n)]
+
+
+def test_later_turns_are_a_conversation_the_api_accepts(mock):
+    """The rules are the API's: a message with calls is followed by one answer
+    per call, under the same id, before anybody else speaks."""
+    button = Controls(read=lambda w, budget_s: Reading([Target("button", "Save", 20, 20, 80, 40)], w), refind=lambda t, w: t,
+                      window=lambda: WindowInfo(pid=-1, title="Editor", app="editor", x=0, y=0, w=2000, h=1000))
+    _, bodies, _ = run(mock, clicks(5), controls=button, max_turns=5)
+    last = bodies[-1]["messages"]
+    assert [m["role"] for m in last] == ["system"] + ["user", "assistant", "tool", "tool"] * 4 + ["user"]
+    ids = []
+    for i, m in enumerate(last):
+        if m["role"] == "assistant":
+            asked = [c["id"] for c in m["tool_calls"]]
+            assert asked == [t["tool_call_id"] for t in last[i + 1:i + 1 + len(asked)]]
+            ids += asked
+    assert len(set(ids)) == len(ids) == 8
+    assert json.loads(last[2]["tool_calls"][0]["function"]["arguments"]) == {"x": 100, "y": 100}, "as the model wrote it"
+    assert "click" in last[3]["content"] and "wait" in last[4]["content"]
+    users = [m for m in last if m["role"] == "user"]
+    assert [pictures(m) for m in users] == [0, 0, 1, 1, 1], "more than three screenshots make Holo4 worse, its makers say"
+    assert ["[old screenshot left out]" in words(m) for m in users] == [True, True, False, False, False]
+    assert ["Task: t" in words(m) for m in users] == [True] + [False] * 4
+    assert ["Controls in the active window" in words(m) for m in users] == [False] * 4 + [True], "old numbers mean nothing now"
+
+
+def test_a_long_task_keeps_its_beginning_and_stays_short(mock):
+    _, bodies, _ = run(mock, clicks(40), max_turns=30)
+    last = bodies[-1]["messages"]
+    assert len(bodies) == 30 and sum(m["role"] == "user" for m in last) == 22
+    assert "Task: t" in words(last[1])
+    assert json.loads(last[-4]["tool_calls"][0]["function"]["arguments"])["x"] == 100 + 9 * 28, "the turn before this one"
+    assert sum(pictures(m) for m in last if m["role"] == "user") == 3
+
+
+def test_a_task_that_changes_on_the_way_is_said_again(mock):
+    def between(brain, turn):
+        if turn == 2:
+            brain.task = "something else"
+
+    _, bodies, _ = run(mock, clicks(4), between=between, max_turns=4)
+    newest = [words(b["messages"][-1]) for b in bodies]
+    assert ["Task: " in n for n in newest] == [True, False, True, False] and "Task: something else" in newest[2]
+
+
+def test_the_next_task_starts_a_new_conversation(mock):
+    bodies = []
+
+    def answer(request):
+        bodies.append(json.loads(request.content))
+        return sse(DONE)
+
+    mock(answer)
+    clock, ring, ks = SessionClock(), FrameRing(), KillSwitch()
+    ring.push(Frame(b"\xff\xd8jpeg", 1000, 500, clock.now(), display=DISPLAY))
+    decider = FakeDecider({"risk": 0, "step_done": 0.9})
+    brain = Brain(provider=OpenAICompatibleProvider("northcua-nano", None, "http://localhost:1/v1"), decider=decider, ring=ring,
+                  executor=Executor(DryRunBackend(), clock, ks), gate=SafetyGate(decider), clock=clock, killswitch=ks,
+                  config=BrainConfig(max_turns=3), printer=lambda m: None)
+    asyncio.run(brain.run("first"))
+    asyncio.run(brain.run("second"))
+    assert [m["role"] for m in bodies[-1]["messages"]] == ["system", "user"] and "Task: second" in words(bodies[-1]["messages"][1])
+
+
+def test_what_the_model_noted_stays_when_its_screenshot_goes(mock):
+    first = [{"choices": [{"delta": {"content": "<think>\nlong thoughts\n</think>\n\nThe code is 4711."}}]}]
+    _, bodies, _ = run(mock, [first + clicks(1)[0]] + clicks(4)[1:], max_turns=4)
+    said = [m["content"] for m in bodies[-1]["messages"] if m["role"] == "assistant"]
+    assert said == ["The code is 4711.", "", ""]
+
+
+def test_broken_json_is_not_sent_back(mock):
+    """llama.cpp b13559 answers 500 to a conversation with half a call in it."""
+    _, bodies, _ = run(mock, [deltas(begin(0, "click", '{"x": 5'))] + clicks(2), max_turns=2)
+    call, = bodies[1]["messages"][2]["tool_calls"]
+    assert json.loads(call["function"]["arguments"]) == {}

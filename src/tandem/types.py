@@ -11,10 +11,18 @@ from typing import Any, Literal
 
 @dataclass
 class Message:
-    """One chat message. `content` is plain text; images travel separately."""
+    """One chat message. `content` is plain text; the newest images travel separately.
 
-    role: Literal["system", "user", "assistant"]
+    The rest is for models that act through tool calls and are shown the task so
+    far: the screenshot an earlier message came with, the calls the model made
+    ({"id", "name", "arguments"}) and, in a "tool" message, which call it answers.
+    """
+
+    role: Literal["system", "user", "assistant", "tool"]
     content: str
+    images: tuple["Frame", ...] = ()
+    calls: tuple[dict[str, str], ...] = ()
+    call_id: str = ""
 
 
 @dataclass

@@ -12,7 +12,7 @@ import asyncio
 import re
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, TextIO, Protocol
 
 from ..act.events import HeldState, OSEvent
@@ -114,6 +114,8 @@ class CommandSink(Protocol):
 MAX_COMMANDS = 25  # in one reply; the prompt asks for 6
 # After one of these is refused, what follows would act on the wrong thing.
 LEADS = re.compile(r"(?:click|double|drag|type|press|open|\w+click)\b", re.I)
+EARLIER_SCREENS = 2  # how many earlier screenshots a tool-call model sees again
+EARLIER_TURNS = 20  # and how many earlier turns, besides the first one
 SAME_AGAIN = 3  # the same text typed in this many turns: say so
 STUCK_AFTER = 4  # turns in a row that acted without the screen reacting
 SAME_SPOT = 0.01  # of the picture's width: closer than this is the same point
@@ -188,6 +190,8 @@ class Brain:
         self._acts: list[Command] = []  # what this turn did
         self._acts_before: list[Command] = []  # what the last turn that did anything did
         self._same_turns = 0  # turns in a row that did exactly that
+        self._talk: list[list[Message]] = []  # the turns so far, for a model that acts through tool calls
+        self._told = ("", "")  # the task and task list that conversation has seen
         self.last_point = None  # PointResult of the last `point` line
 
     # ------------------------------------------------------------------ utils
@@ -591,15 +595,18 @@ class Brain:
         self._lost_place = None
         safe_window = sanitize_untrusted(self._turn_window) if self._turn_window else None
         a = self.tasks.active()
+        told = (self.task, self.tasks.summary())
+        known = bool(self._talk) and told == self._told
+        self._told = told
         context = build_context(
-            task=self.task,
+            task="" if known else self.task,
             frame=frame,
             turn=turn,
             max_turns=self.cfg.max_turns,
             held=self.executor.held.describe(),
             confirmed=self.confirmed,
             feedback=self.feedback,
-            tasks_summary=self.tasks.summary(),
+            tasks_summary="" if known else told[1],
             notes=self.tasks.notes(a.id if a else None),
             transcript=self.transcript,
             cursor_px=cursor_px,
@@ -608,6 +615,7 @@ class Brain:
             dry_run=self.cfg.dry_run,
             space=self.space,
             tools=bool(self.tools),
+            later=bool(self._talk),
         )
         self.feedback = []
         images = list(frames) + self.extra_images
@@ -615,7 +623,8 @@ class Brain:
         listed = "\n\n" + self.controls.describe(spots, frame, self.space) if spots else ""
         system = tools_prompt() if self.tools else system_prompt(
             self.space, pointer=self.pointer is not None, controls=self.controls is not None)
-        messages = [Message("system", system), Message("user", context + listed)]
+        messages = [Message("system", system), *self._talk_so_far(), Message("user", context + listed)]
+        done_before = len(self.confirmed)
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
             f"{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB -> {self.provider.name}"
@@ -752,6 +761,8 @@ class Brain:
             input_tokens=getattr(pt, "input_tokens", None),
             output_tokens=getattr(pt, "output_tokens", None),
         )
+        if self.tools:
+            self._remember_turn(turn, Message("user", context, images=(frame,)), self.confirmed[done_before:])
         self._notice_repeats(typed)
         self._notice_same_turn(frame)
         unknown = [p for p in parser.prose if self.tools and p.startswith(NO_SUCH_TOOL)]
@@ -764,6 +775,25 @@ class Brain:
         # App-response watchers keep running into the next turn: they only
         # fill in clocks, and the loop waits for the screen to react itself.
         return n_cmds, stopped
+
+    def _remember_turn(self, turn: int, asked: Message, results: list[str]) -> None:
+        """Computer-use models learned on a running conversation: screenshot,
+        their own call, its result, the next screenshot. Shown only a summary
+        of what they did, they do it again."""
+        calls = tuple({**c, "id": f"call_{turn}_{i}"} for i, c in enumerate(getattr(self.provider, "last_calls", None) or []))
+        said = getattr(self.provider, "last_said", "")
+        if not calls and not said:
+            return
+        answers = results if len(results) == len(calls) else ["; ".join(results) or "nothing was done"] * len(calls)
+        self._talk.append([asked, Message("assistant", said, calls=calls),
+                           *(Message("tool", r, call_id=c["id"]) for c, r in zip(calls, answers))])
+
+    def _talk_so_far(self) -> list[Message]:
+        """The first turn, which has the task, and the latest ones; pictures only for the last few."""
+        turns = self._talk[:1] + self._talk[1:][-EARLIER_TURNS:]
+        blind = len(turns) - EARLIER_SCREENS
+        return [replace(m, content="[old screenshot left out]\n" + m.content, images=()) if m.images and i < blind else m
+                for i, turn in enumerate(turns) for m in turn]
 
     def _notice_repeats(self, typed: set[str]) -> None:
         for text in typed:
@@ -883,7 +913,7 @@ class Brain:
 
     # -------------------------------------------------------------------- run
     async def run(self, task: str) -> RunResult:
-        self.task = task
+        self.task, self._talk = task, []
         start = self.clock.now()
         if self.tasks.active() is None:
             self.tasks.add(task, activate=True)

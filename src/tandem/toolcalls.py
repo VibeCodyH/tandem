@@ -29,7 +29,8 @@ _X, _Y = _int("0-1000 across the screenshot"), _int("0-1000 down the screenshot"
 _CONTROL = _int("number of a listed control, without the #; when given, x and y are not needed")
 
 TOOLS: tuple[ToolSpec, ...] = (
-    _tool("click", "Click a listed control by its number, or a point.", control=_CONTROL, x=_X, y=_Y,
+    _tool("click", "Click a listed control by its number, or a point.", ("element",),
+          element=_str("the target in a few words: its text, what it is, where it is"), control=_CONTROL, x=_X, y=_Y,
           button={"type": "string", "enum": ["left", "right", "middle"]},
           count=_int("2 for a double click, 3 selects all text in a field")),
     _tool("type", "Type text. With control, clicks that field first.", ("text",), text=_str("the text"), control=_CONTROL),
@@ -77,6 +78,8 @@ def as_line(name: str, args: dict[str, Any]) -> str | None:
         return json.dumps(str(args.get(key) or ""), ensure_ascii=False)
 
     number = word("control").lstrip("#")
+    if number == word("x") and word("y"):
+        number = ""  # Holo4 fills in x twice when it means a point
     on = f"#{number}" if number and number != "0" else ""
     if name == "click":
         line = f"click {on or _point(word('x'), word('y'))} {word('button', 'left')}"
@@ -84,7 +87,7 @@ def as_line(name: str, args: dict[str, Any]) -> str | None:
     if name == "type":
         return f"type {on} {text('text')}" if on else f"type {text('text')}"
     if name == "press":
-        return f"press {word('keys')}"
+        return f"press {_chord(args.get('keys'))}"
     if name == "scroll":
         return f"scroll {_point(word('x'), word('y'))} 0 {word('amount')}"
     if name == "drag":
@@ -102,8 +105,26 @@ def as_line(name: str, args: dict[str, Any]) -> str | None:
     return None
 
 
+def _chord(keys: Any) -> str:
+    """`ctrl+a`, also from a list of keys, which is what Holo4 was trained to write."""
+    if isinstance(keys, str) and keys.lstrip().startswith("["):
+        try:
+            keys = json.loads(keys)
+        except ValueError:
+            pass
+    parts = keys if isinstance(keys, list) else [keys or ""]
+    return " ".join("+".join(str(k) for k in parts).split())
+
+
 def _point(x: str, y: str) -> str:
     return f"{x} {y}" if x and y else "0"  # half a point is refused, never guessed
+
+
+def _is_object(text: str) -> bool:
+    try:
+        return isinstance(json.loads(text), dict)
+    except ValueError:
+        return False
 
 
 class CallReader:
@@ -131,12 +152,15 @@ class CallReader:
             call["name"] += fn.get("name") or ""
             args = fn.get("arguments")
             call["arguments"] += args if isinstance(args, str) else json.dumps(args) if args else ""
-            try:
-                whole = isinstance(json.loads(call["arguments"]), dict)
-            except ValueError:
-                whole = False
-            if whole:
+            if _is_object(call["arguments"]):
                 yield from self._send(call)
+
+    @property
+    def made(self) -> list[dict[str, str]]:
+        """The calls that were passed on, as the model wrote them. Half a call
+        is shown as an empty one: servers refuse to read broken JSON back."""
+        return [{"name": c["name"], "arguments": c["arguments"] if _is_object(c["arguments"]) else "{}"}
+                for _, c in sorted(self._calls.items()) if c["sent"]]
 
     def flush(self) -> Iterator[str]:
         yield from self._finish(before=None)

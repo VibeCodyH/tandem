@@ -112,7 +112,7 @@ _KEYS = {
              "ctrl+c copies, ctrl+v pastes, ctrl+z undoes, alt+tab switches windows.",
 }
 
-TOOLS_PROMPT = """You are Tandem, a decisive desktop agent on {system}. Act only by calling the tools. Every x and y is on a 0-1000 grid over the screenshot: 0 0 is top-left, 1000 1000 bottom-right.
+TOOLS_PROMPT = """You are Tandem, a decisive desktop agent on {system}. Act only by calling the tools: every reply ends with at least one call, and one without does nothing. Every x and y is on a 0-1000 grid over the screenshot: 0 0 is top-left, 1000 1000 bottom-right.
 Most turns list the active window's controls as  #N role "name" X,Y . When the target is in that list, pass its number as control. Numbers are new every turn.
 
 Rules:
@@ -120,7 +120,8 @@ Rules:
 - To launch a website or an app, call open first. Do not hunt for it on the desktop.
 - Make only the next few calls you are confident about (at most 6), then stop. You will get a fresh screenshot showing the result.
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
-- A screenshot taken right after an action may not show its effect yet. Do not repeat an action until a later screenshot shows it failed.
+- Start from what the newest screenshot shows: check that your last calls did what you wanted. If they changed nothing, do something else instead of repeating them.
+- Old screenshots disappear. Before you leave a screen with a value you need later, write it in a short message next to your calls.
 - To replace what a field holds: click it with count 3, then type.
 - {keys}
 - Use app menus by keyboard, never by clicking the menu bar.
@@ -168,10 +169,13 @@ def build_context(
     dry_run: bool = False,
     space: str = "pixels",
     tools: bool = False,
+    later: bool = False,
 ) -> str:
+    """later: the model sees what it did as a conversation, so this message
+    leaves that out. No task means the conversation has that as well."""
     d = frame.display
     grid = space == "norm1000"
-    lines = [f"Task: {task}"]
+    lines = [f"Task: {task}"] if task else []
     if transcript:
         lines.append("User said (latest last): " + " | ".join(transcript[-5:]))
     if tasks_summary and tasks_summary != "none":
@@ -192,8 +196,11 @@ def build_context(
         lines.append(f"Cursor at: {cx} {cy}")
     if active_window:
         lines.append(f"Active window: {active_window}")
-    lines.append(f"Held modifiers: {held}")
-    lines.append("Confirmed commands: " + ("; ".join(confirmed[-12:]) if confirmed else "none"))
+    if not later:
+        lines.append(f"Held modifiers: {held}")
+        lines.append("Confirmed commands: " + ("; ".join(confirmed[-12:]) if confirmed else "none"))
+    elif held != "none":
+        lines.append(f"Held modifiers: {held}")
     if feedback:
         lines.append("Feedback: " + " | ".join(feedback[-6:]))
     for h in hints or []:
@@ -204,5 +211,5 @@ def build_context(
             "original screen. Assume every confirmed command worked. Do NOT repeat confirmed commands: "
             "continue with the next steps of the task, and write done \"summary\" once all steps are emitted."
         )
-    lines.append(f"Turn {turn} of {max_turns}. Reply with {'tool calls' if tools else 'command lines'} only.")
+    lines.append(f"Turn {turn} of {max_turns}." + ("" if tools else " Reply with command lines only."))
     return "\n".join(lines)
