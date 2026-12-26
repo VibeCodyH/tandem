@@ -163,6 +163,10 @@ class MSSBackend:
     def __init__(self) -> None:
         import mss
 
+        if sys.platform == "win32":
+            from .displays import ensure_win32_dpi_awareness
+
+            ensure_win32_dpi_awareness()
         self._mss = mss.mss()
 
     def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:

@@ -108,6 +108,8 @@ type #N "text"            (clicks that field and types at the end of what is in 
 _KEYS = {
     "darwin": "Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+l focuses a browser address bar, cmd+t opens a new tab, "
               "cmd+c copies, cmd+v pastes, cmd+tab switches apps.",
+    "win32": "Prefer keyboard shortcuts: ctrl+l focuses a browser address bar, ctrl+t opens a new tab, ctrl+w closes a tab, "
+             "ctrl+c copies, ctrl+v pastes, ctrl+z undoes, alt+tab switches windows.",
     "linux": "Prefer keyboard shortcuts: ctrl+l focuses a browser address bar, ctrl+t opens a new tab, ctrl+w closes a tab, "
              "ctrl+c copies, ctrl+v pastes, ctrl+z undoes, alt+tab switches windows.",
 }
@@ -134,8 +136,13 @@ Rules:
 
 def tools_prompt() -> str:
     """The planner prompt for models that answer with tool calls."""
-    mac = sys.platform == "darwin"
-    return TOOLS_PROMPT.format(system="macOS" if mac else "Linux", keys=_KEYS["darwin" if mac else "linux"])
+    if sys.platform == "darwin":
+        system, key_id = "macOS", "darwin"
+    elif sys.platform == "win32":
+        system, key_id = "Windows", "win32"
+    else:
+        system, key_id = "Linux", "linux"
+    return TOOLS_PROMPT.format(system=system, keys=_KEYS[key_id])
 
 
 def system_prompt(space: str = "pixels", *, pointer: bool = False, controls: bool = False) -> str:

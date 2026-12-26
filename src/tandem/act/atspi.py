@@ -314,6 +314,10 @@ def read_window(win: WindowInfo | None = None, *, budget_s: float = 1.2) -> Read
         from .ax_darwin import read_window as _read_darwin
 
         return _read_darwin(win, budget_s=budget_s)
+    if sys.platform == "win32":
+        from .uia_win32 import read_window as _read_win32
+
+        return _read_win32(win, budget_s=budget_s)
     win = win or active_window_info()
     if win is None:
         return Reading(problem="I cannot tell which window is active")
@@ -402,6 +406,10 @@ def still_there(target: Target, win: WindowInfo) -> Target | None:
         from .ax_darwin import still_there as _still_darwin
 
         return _still_darwin(target, win)
+    if sys.platform == "win32":
+        from .uia_win32 import still_there as _still_win32
+
+        return _still_win32(target, win)
     try:
         A = _atspi()
         with _lock:

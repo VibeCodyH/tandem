@@ -1,4 +1,4 @@
-"""Display enumeration and cursor position (Linux Wayland/Hyprland/Sway/X11 & macOS Quartz)."""
+"""Display enumeration and cursor position (Linux Wayland/Hyprland/Sway/X11, macOS Quartz, Windows Win32)."""
 from __future__ import annotations
 
 import json
@@ -141,6 +141,175 @@ def _active_window_darwin() -> WindowInfo | None:
     except Exception:
         pass
     return None
+
+
+# ------------------------------------------------------------------- Windows
+_win32_dpi_ready = False
+
+
+def ensure_win32_dpi_awareness() -> None:
+    """Opt into Per-Monitor V2 DPI awareness so Win32 coords match mss pixels 1:1."""
+    global _win32_dpi_ready
+    if _win32_dpi_ready or sys.platform != "win32":
+        return
+    _win32_dpi_ready = True
+    try:
+        import ctypes
+
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        u32.SetProcessDpiAwarenessContext.restype = ctypes.c_bool
+        if u32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:
+        pass
+    try:
+        import ctypes
+
+        ctypes.WinDLL("shcore").SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+    except Exception:
+        pass
+
+
+def _list_displays_win32() -> list[DisplayGeometry]:
+    import ctypes
+    from ctypes import wintypes
+
+    ensure_win32_dpi_awareness()
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    shcore = None
+    try:
+        shcore = ctypes.WinDLL("shcore", use_last_error=True)
+    except Exception:
+        pass
+
+    class _MONITORINFOEXW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+            ("szDevice", wintypes.WCHAR * 32),
+        ]
+
+    out: list[DisplayGeometry] = []
+    MONITORENUMPROC = ctypes.WINFUNCTYPE(
+        wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
+    )
+
+    def cb(hmon, _hdc, _rect, _data):
+        info = _MONITORINFOEXW()
+        info.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+        if not u32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            return True
+        r = info.rcMonitor
+        scale = 1.0
+        if shcore is not None:
+            try:
+                dx, dy = wintypes.UINT(), wintypes.UINT()
+                if shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dx), ctypes.byref(dy)) == 0 and dx.value:
+                    scale = round(dx.value / 96.0, 2)
+            except Exception:
+                pass
+        out.append(
+            DisplayGeometry(
+                display_id=len(out) + 1,
+                x=float(r.left),
+                y=float(r.top),
+                width_pt=float(r.right - r.left),
+                height_pt=float(r.bottom - r.top),
+                scale=scale,
+                is_main=bool(info.dwFlags & 1),  # MONITORINFOF_PRIMARY
+                name=info.szDevice.rstrip("\x00"),
+            )
+        )
+        return True
+
+    u32.EnumDisplayMonitors(None, None, MONITORENUMPROC(cb), 0)
+    out.sort(key=lambda d: (not d.is_main, d.x, d.y))
+    return out
+
+
+def _cursor_position_win32() -> tuple[float, float]:
+    import ctypes
+    from ctypes import wintypes
+
+    ensure_win32_dpi_awareness()
+    pt = wintypes.POINT()
+    ctypes.WinDLL("user32").GetCursorPos(ctypes.byref(pt))
+    return float(pt.x), float(pt.y)
+
+
+def _win32_process_name(pid: int) -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        size = wintypes.DWORD(len(buf))
+        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return os.path.splitext(os.path.basename(buf.value))[0]
+    except Exception:
+        pass
+    finally:
+        k32.CloseHandle(h)
+    return ""
+
+
+def _active_window_win32() -> WindowInfo | None:
+    import ctypes
+    from ctypes import wintypes
+
+    ensure_win32_dpi_awareness()
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    hwnd = u32.GetForegroundWindow()
+    if not hwnd:
+        return None
+    pid = wintypes.DWORD(0)
+    u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value or pid.value == os.getpid():
+        return None
+
+    length = u32.GetWindowTextLengthW(hwnd)
+    title = ""
+    if length > 0:
+        buf = ctypes.create_unicode_buffer(length + 1)
+        u32.GetWindowTextW(hwnd, buf, len(buf))
+        title = buf.value.strip()
+    if title in OWN_TITLES:
+        return None
+
+    rect = wintypes.RECT()
+    got_rect = False
+    try:
+        # DWMWA_EXTENDED_FRAME_BOUNDS (9) excludes invisible drop-shadow borders on Win10/11.
+        dwm = ctypes.WinDLL("dwmapi")
+        if dwm.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)) == 0:
+            got_rect = True
+    except Exception:
+        pass
+    if not got_rect and not u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return None
+    w = float(rect.right - rect.left)
+    h = float(rect.bottom - rect.top)
+    if w <= 0 or h <= 0:
+        return None
+    app = _win32_process_name(int(pid.value))
+    return WindowInfo(
+        pid=int(pid.value),
+        title=title or app,
+        app=app,
+        x=float(rect.left),
+        y=float(rect.top),
+        w=w,
+        h=h,
+    )
 
 
 # ----------------------------------------------------------------------- Linux
@@ -350,12 +519,16 @@ def _cursor_position_linux() -> tuple[float, float]:
 def list_displays() -> list[DisplayGeometry]:
     if sys.platform == "darwin":
         return _list_displays_darwin()
+    if sys.platform == "win32":
+        return _list_displays_win32()
     return _list_displays_linux()
 
 
 def cursor_position() -> tuple[float, float]:
     if sys.platform == "darwin":
         return _cursor_position_darwin()
+    if sys.platform == "win32":
+        return _cursor_position_win32()
     return _cursor_position_linux()
 
 
@@ -417,6 +590,8 @@ def active_window_info() -> WindowInfo | None:
     try:
         if sys.platform == "darwin":
             win = _active_window_darwin()
+        elif sys.platform == "win32":
+            win = _active_window_win32()
         elif os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
             win = parse_hyprland_window(_run_text(["hyprctl", "-j", "activewindow"], 0.5) or "null")
         elif os.environ.get("SWAYSOCK") and shutil.which("swaymsg"):
@@ -492,7 +667,7 @@ def focus_last_window() -> None:
 
 def active_window_display(displays: list[DisplayGeometry] | None = None) -> DisplayGeometry | None:
     """Return the display containing the currently focused non-Tandem window."""
-    if sys.platform == "darwin":
+    if sys.platform in ("darwin", "win32"):
         win = active_window_info()
         if win is None:
             return None

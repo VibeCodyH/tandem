@@ -2,12 +2,17 @@
 
 import asyncio
 import json
+import sys
 from contextlib import asynccontextmanager
 from io import BytesIO
 from tempfile import TemporaryDirectory
 
 import pytest
 from PIL import Image
+
+if sys.platform == "win32":
+    pytest.skip("Unix domain socket control server tests are Unix-only", allow_module_level=True)
+
 from websockets.asyncio.server import unix_serve
 from websockets.asyncio.client import unix_connect
 from mcp.shared.memory import create_connected_server_and_client_session

@@ -111,6 +111,8 @@ def _xdg_default_is_real_browser() -> bool:
 def _url_open_cmd(url: str) -> list[str]:
     if sys.platform == "darwin":
         return ["open", url]
+    if sys.platform == "win32":
+        return ["cmd", "/c", "start", "", url]
     # Only use xdg-open if the configured default browser is an actual browser
     # (prevents non-browser handlers like bot-bubble.desktop from hijacking URLs).
     if shutil.which("xdg-open") and _xdg_default_is_real_browser():
@@ -233,12 +235,23 @@ def resolve_open_target(target: str) -> tuple[str, list[str] | None]:
     if not p.is_absolute():
         p = next((d for d in _home_folders() if d.name.lower() == low.removesuffix(" folder")), p)
     if p.is_absolute() and p.exists():
-        return str(p), (["open", str(p)] if sys.platform == "darwin" else ["xdg-open", str(p)])
+        if sys.platform == "darwin":
+            return str(p), ["open", str(p)]
+        if sys.platform == "win32":
+            return str(p), ["cmd", "/c", "start", "", str(p)]
+        return str(p), ["xdg-open", str(p)]
 
     # 6. macOS `open -a` (only when the app actually exists on this Mac)
     if sys.platform == "darwin":
         if _macos_app_exists(raw):
             return raw, ["open", "-a", raw]
+        return raw, None
+
+    # 6b. Windows Start Menu shortcuts & common app aliases
+    if sys.platform == "win32":
+        win_cmd = _windows_app_cmd(low)
+        if win_cmd is not None:
+            return raw, win_cmd
         return raw, None
 
     # 7. An installed desktop app. Programs without a launcher are not started:
@@ -275,13 +288,67 @@ def _macos_app_exists(name: str) -> bool:
     return False
 
 
+_WIN_APP_ALIASES: dict[str, str] = {
+    "notepad": "notepad.exe",
+    "calculator": "calc.exe",
+    "calc": "calc.exe",
+    "paint": "mspaint.exe",
+    "explorer": "explorer.exe",
+    "files": "explorer.exe",
+    "file explorer": "explorer.exe",
+    "settings": "ms-settings:",
+    "terminal": "wt.exe",
+    "powershell": "powershell.exe",
+    "cmd": "cmd.exe",
+    "edge": "msedge.exe",
+    "chrome": "chrome.exe",
+    "firefox": "firefox.exe",
+    "brave": "brave.exe",
+    "vs code": "code",
+    "vscode": "code",
+    "code": "code",
+}
+
+
+def _windows_app_cmd(low: str) -> list[str] | None:
+    alias = _WIN_APP_ALIASES.get(low)
+    if alias:
+        if alias.endswith(":"):
+            return ["cmd", "/c", "start", "", alias]
+        found = shutil.which(alias)
+        if found:
+            return [found]
+    for cand in (low, f"{low}.exe"):
+        found = shutil.which(cand)
+        if found:
+            return [found]
+    roots = [
+        Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+    ]
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            for lnk in root.rglob("*.lnk"):
+                if lnk.stem.lower() == low:
+                    return ["cmd", "/c", "start", "", str(lnk)]
+        except OSError:
+            continue
+    return None
+
+
 def launch_target(target: str) -> tuple[bool, str]:
     """Resolve and launch `target` detached. Returns (ok, summary_or_error)."""
     label, cmd = resolve_open_target(target)
     if not cmd:
         return False, f"could not find app or URL for {target!r}"
     try:
-        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        if sys.platform == "win32":
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+        else:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except Exception as exc:
         return False, f"failed to launch {label}: {exc}"
     return True, f"opened {label}"

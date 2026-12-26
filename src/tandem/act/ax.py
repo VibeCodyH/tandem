@@ -1,7 +1,8 @@
 """Accessibility helpers: read the element under a point, query elements, press.
 
 - Linux: AT-SPI2, see `atspi.py`.
-- macOS: ApplicationServices AXUIElement.
+- macOS: ApplicationServices AXUIElement, see `ax_darwin.py`.
+- Windows: UI Automation, see `uia_win32.py`.
 
 All calls fail soft (return [] / False) so the agent keeps working from pixels
 when accessibility is unavailable for an application.
@@ -77,6 +78,10 @@ def query_actionable_elements(max_elements: int = 120) -> list[dict]:
 # ------------------------------------------------------------------ public API
 def element_chain(gx: float, gy: float, depth: int = 4) -> list[AXElement]:
     """The element at a global point plus up to `depth` ancestors."""
+    if sys.platform == "win32":
+        from .uia_win32 import element_chain as _chain_win32
+
+        return _chain_win32(gx, gy, depth)
     if sys.platform != "darwin":
         from .atspi import nodes_at
 
@@ -107,6 +112,10 @@ def element_chain(gx: float, gy: float, depth: int = 4) -> list[AXElement]:
 
 def press(element: AXElement) -> bool:
     """Press/click the element via Accessibility (live mode only). True on success."""
+    if sys.platform == "win32":
+        from .uia_win32 import press as _press_win32
+
+        return _press_win32(element)
     if sys.platform != "darwin":
         try:
             return element.ref.get_n_actions() > 0 and bool(element.ref.do_action(0))
@@ -121,6 +130,10 @@ def press(element: AXElement) -> bool:
 
 
 def is_trusted() -> bool:
+    if sys.platform == "win32":
+        from .uia_win32 import is_available as _uia_available
+
+        return _uia_available()
     if sys.platform != "darwin":
         from .atspi import is_available
 
@@ -138,7 +151,7 @@ def active_window() -> str | None:
 
     Ignores Tandem's own floating HUD/overlay windows and always fails soft.
     """
-    if sys.platform == "darwin":
+    if sys.platform in ("darwin", "win32"):
         try:
             from ..capture.displays import active_window_info
 
@@ -149,6 +162,8 @@ def active_window() -> str | None:
                 return (win.app or win.title[:80]) or None
         except Exception:
             pass
+        if sys.platform == "win32":
+            return None
         try:
             from AppKit import NSWorkspace
 
