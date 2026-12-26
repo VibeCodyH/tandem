@@ -245,7 +245,15 @@ class ParakeetLocalTranscription:
             text = await self._ask(pcm[lead:], rate) or text
         return text
 
-    async def _ask(self, pcm: bytes, rate: int) -> str:
+    async def transcribe_partial(self, pcm: bytes, rate: int, *, max_seconds: float = 6.0) -> str:
+        """Fast single-pass partial decode on the local CPU worker (skips final retry)."""
+        max_bytes = int(max(0.5, max_seconds) * rate) * 2
+        if len(pcm) > max_bytes:
+            pcm = pcm[-max_bytes:]
+        return await self._ask(pcm, rate, timeout_s=2.0)
+
+    async def _ask(self, pcm: bytes, rate: int, *, timeout_s: float | None = None) -> str:
+        reply_timeout = self.REPLY_TIMEOUT_S if timeout_s is None else timeout_s
         async with self._loop_lock():
             for attempt in (1, 2):
                 proc = await self._ensure()
@@ -255,7 +263,7 @@ class ParakeetLocalTranscription:
                 try:
                     proc.stdin.write(json.dumps(req).encode() + b"\n" + pcm)
                     await proc.stdin.drain()
-                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=self.REPLY_TIMEOUT_S)
+                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=reply_timeout)
                     if not line:
                         raise ConnectionError("speech worker died")
                 except (ConnectionError, TimeoutError):

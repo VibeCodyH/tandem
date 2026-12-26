@@ -179,6 +179,15 @@ def list_linux_audio_sources() -> list[tuple[str, str]]:
         return []
 
 
+def find_linux_aec_source(sources: list[tuple[str, str]] | None = None) -> str | None:
+    """Return the first PipeWire/PulseAudio WebRTC echo-cancelled source, if present."""
+    for src_id, desc in (sources if sources is not None else list_linux_audio_sources()):
+        low = f"{src_id} {desc}".lower()
+        if "echo-cancel" in low or "echo_cancel" in low or "aec" in low:
+            return src_id
+    return None
+
+
 async def play_pcm(pcm: bytes, rate: int = 24000) -> None:
     """Play mono PCM16LE bytes asynchronously via PipeWire/PulseAudio/ALSA."""
     if not pcm:

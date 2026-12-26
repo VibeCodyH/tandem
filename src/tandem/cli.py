@@ -188,17 +188,23 @@ def _perm_checks() -> list[tuple[str, str, str]]:
     if sys.platform != "darwin":
         return _perm_checks_linux()
     rows = []
+    post_ok: bool | None = None
     try:
         import Quartz as Q
 
         rows.append(("Screen Recording", "ok" if Q.CGPreflightScreenCaptureAccess() else "MISSING", "capture"))
         rows.append(("Input Monitoring", "ok" if Q.CGPreflightListenEventAccess() else "MISSING", "user-input interrupt, Esc x2"))
-        rows.append(("Post events", "ok" if Q.CGPreflightPostEventAccess() else "MISSING", "--live injection"))
+        post_ok = bool(Q.CGPreflightPostEventAccess())
+        rows.append(("Post events", "ok" if post_ok else "MISSING", "--live injection"))
     except Exception as exc:
         rows.append(("Quartz", f"ERROR {exc}", ""))
     from .act.ax import is_trusted
 
-    rows.append(("Accessibility", "ok" if is_trusted() else "MISSING", "AX inspect, --live injection"))
+    ax_ok = is_trusted()
+    if post_ok is not None and post_ok != ax_ok:
+        rows.append(("Accessibility", "PARTIAL", "Post events & Accessibility disagree — re-toggle or run: tccutil reset Accessibility"))
+    else:
+        rows.append(("Accessibility", "ok" if ax_ok else "MISSING", "AX inspect, --live injection"))
     try:
         import AVFoundation as AV
 
@@ -321,9 +327,17 @@ def doctor_fixes(perms: list[tuple[str, str, str]], key_vendors: set[str], local
         if name not in PERM_PANES or not macos:
             continue
         pane, label, effect = PERM_PANES[name]
-        fixes.append(f"{name} is off, so {effect} Open System Settings > Privacy & Security > {label}, turn on "
-                     f"{host_app}, then quit and reopen it. Shortcut: "
-                     f"open 'x-apple.systempreferences:com.apple.preference.security?{pane}'")
+        if status == "PARTIAL":
+            fixes.append(
+                f"{name} is half-granted (Post events and Accessibility disagree), so {effect} "
+                f"Toggle {host_app} off and back on in System Settings > Privacy & Security > {label}, "
+                f"or run: tccutil reset Accessibility — shortcut: "
+                f"open 'x-apple.systempreferences:com.apple.preference.security?{pane}'"
+            )
+        else:
+            fixes.append(f"{name} is off, so {effect} Open System Settings > Privacy & Security > {label}, turn on "
+                         f"{host_app}, then quit and reopen it. Shortcut: "
+                         f"open 'x-apple.systempreferences:com.apple.preference.security?{pane}'")
     vendor, _ = split_spec(cfg.provider)
     usable = bool(key_vendors) or bool(local_up)
     if not usable:
