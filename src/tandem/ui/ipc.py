@@ -2,6 +2,7 @@
 control the running Tandem Linux desktop app instantaneously."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,12 @@ from typing import Callable
 
 def socket_path() -> Path:
     runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/tandem-{os.getuid()}"
-    return Path(runtime) / "tandem.sock"
+    path = Path(runtime) / "tandem.sock"
+    # macOS AF_UNIX sun_path is capped at 104 bytes; hash long paths into /tmp.
+    if len(str(path).encode("utf-8")) >= 100:
+        tag = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:12]
+        return Path("/tmp") / f"tnd-{os.getuid()}-{tag}.sock"
+    return path
 
 
 def send_ctl(action: str, payload: dict | None = None, timeout: float = 1.5) -> dict:

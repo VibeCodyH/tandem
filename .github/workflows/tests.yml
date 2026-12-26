@@ -5,27 +5,73 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 permissions:
   contents: read
 
 jobs:
   unit:
     strategy:
+      fail-fast: false
       matrix:
-        python: ["3.11", "3.13"]
-    runs-on: ubuntu-latest
+        include:
+          - os: ubuntu-latest
+            python: "3.11"
+          - os: ubuntu-latest
+            python: "3.13"
+          - os: macos-15
+            python: "3.12"
+    runs-on: ${{ matrix.os }}
     steps:
       # Pinned: actions/checkout v6, actions/setup-python v6.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: ${{ matrix.python }}
-      - run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1
       - run: pip install -e ".[dev,ui]"
       - run: python -m pytest tests --ignore=tests/e2e
 
-  e2e:
+  e2e-image:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-      - run: tests/e2e/run.sh
+      # Pinned: actions/cache v6.1.0.
+      - id: cache-img
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: /tmp/tandem-e2e.tar.zst
+          key: e2e-img-v1-${{ hashFiles('tests/e2e/Containerfile', 'tests/e2e/wl-inject.c') }}
+      - if: steps.cache-img.outputs.cache-hit != 'true'
+        run: |
+          command -v zstd >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq zstd)
+          ENGINE=$(command -v podman || command -v docker)
+          "$ENGINE" build -t localhost/tandem-e2e:44 -f tests/e2e/Containerfile tests/e2e
+          "$ENGINE" save localhost/tandem-e2e:44 | zstd -T0 -3 -o /tmp/tandem-e2e.tar.zst
+
+  e2e:
+    needs: e2e-image
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - id: cache-img
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: /tmp/tandem-e2e.tar.zst
+          key: e2e-img-v1-${{ hashFiles('tests/e2e/Containerfile', 'tests/e2e/wl-inject.c') }}
+      - if: steps.cache-img.outputs.cache-hit == 'true'
+        run: |
+          command -v zstd >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq zstd)
+          ENGINE=$(command -v podman || command -v docker)
+          zstd -dc /tmp/tandem-e2e.tar.zst | "$ENGINE" load
+      - run: tests/e2e/run.sh -- tests/e2e --e2e-shard=${{ matrix.shard }}/4
