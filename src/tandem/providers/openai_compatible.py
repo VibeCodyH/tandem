@@ -69,6 +69,7 @@ class OpenAICompatibleProvider:
         self.timing = StreamTiming()
         self.last_calls: list[dict[str, str]] = []  # the tool calls of the latest answer
         self.last_said = ""  # and what the model wrote next to them
+        self.had_bad_json = False
         # One endpoint, many vendors' models: Gemini models (e.g. OpenRouter's
         # google/gemini-*) point on a 0-1000 grid, the rest in pixels.
         self.coordinate_space = model_space(model)
@@ -93,7 +94,7 @@ class OpenAICompatibleProvider:
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
-        self.timing, self.last_calls, self.last_said = StreamTiming(), [], ""
+        self.timing, self.last_calls, self.last_said, self.had_bad_json = StreamTiming(), [], "", False
         payload = self.payload(messages, images, max_tokens)
         if tools:
             payload["tools"] = [{"type": "function", "function": {
@@ -129,9 +130,19 @@ class OpenAICompatibleProvider:
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
+                details = usage.get("prompt_tokens_details") or {}
+                cached = details.get("cached_tokens")
+                if cached is None:
+                    cached = usage.get("cache_read_input_tokens")
+                if cached is not None:
+                    self.timing.cached_tokens = int(cached)
+            timings = ev.get("timings")
+            if isinstance(timings, dict) and timings.get("cache_n") is not None:
+                self.timing.cached_tokens = int(timings["cache_n"])
         for line in calls.flush():
             self.last_calls = calls.made
             yield line
+        self.had_bad_json = bool(calls.bad_json)
         if prose:
             said = THOUGHT.sub("", "".join(prose))
             self.last_said = said.strip()

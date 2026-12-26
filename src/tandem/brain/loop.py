@@ -60,6 +60,9 @@ class BrainConfig:
     # "auto" (what suits the model), "on" (tool calls) or "off" (command lines).
     tool_calls: str = "auto"
     incognito_shield: bool = True  # block model sends on incognito/private windows (password vaults always blocked)
+    earlier_screens: int = 2  # at most this many earlier screenshots a tool-call model sees again
+    screen_drop_step: int = 2  # drop old screenshots in steps to preserve local KV prefix cache
+    max_frame_age_s: float | None = 8.0  # live-mode capture-stall guard (None disables)
 
 
 @dataclass
@@ -179,15 +182,20 @@ class Brain:
         self.extra_images: list[Frame] = []
         self.interrupted = asyncio.Event()
         self.user_took_over = asyncio.Event()
+        self._steered = asyncio.Event()
+        self._pending_steer: list[str] = []
         executor.user_took_over = self.user_took_over.is_set
         self.task_from_partial = False
         self._done_summary: str | None = None
         self._last_dispatch_t: float | None = None
+        self._last_turn_dispatch_t: float | None = None
+        self._last_turn_changed: bool | None = None
         self._last_mutating_cmd: Command | None = None
         self._verify_retries = 0
         self._turn_window: str | None = None
         self._turn_focus_changed = False
         self._shield_blocked: str | None = None
+        self._capture_stalled: str | None = None
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
@@ -210,6 +218,21 @@ class Brain:
             self.user_took_over.set()  # also cuts off a drag or typing that has begun
         self.interrupted.set()
         self._log("interrupt", reason=reason)
+
+    def steer(self, text: str) -> None:
+        """Redirect a running task mid-flight without losing conversation or screenshots.
+
+        Aborts only the in-flight turn/queue, keeps `_talk` and `Capturer` alive,
+        and injects the user's correction into the very next turn.
+        """
+        clean_text = text.strip()
+        if not clean_text:
+            return
+        self.transcript.append(clean_text)
+        self._pending_steer.append(clean_text)
+        self._steered.set()
+        self.interrupted.set()
+        self._log("steer", text=clean_text)
 
     def add_utterance(self, text: str) -> None:
         """Final transcript. If the task started from a partial, upgrade it."""
@@ -389,6 +412,11 @@ class Brain:
         if res.error:
             timing.extra["error"] = res.error
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
+            if cmd.verb == "type" and any(w in res.error.lower() for w in ("took over", "stopped", "interrupted")):
+                self.feedback.append(
+                    "Typing was interrupted partway; a prefix may already be in the field — "
+                    "check the screenshot and do NOT repeat what is already typed."
+                )
             if cmd.verb == "open":
                 self._lost_place = f"{cmd.as_written} failed"
         self._finish_timing(timing)
@@ -578,10 +606,43 @@ class Brain:
         frame = frames[-1]
         request_t = self.clock.now()
         obs_t = max(frame.t, frame.meta.get("verified_t", frame.t))
+        if (
+            not self.cfg.dry_run
+            and self.cfg.max_frame_age_s is not None
+            and (request_t - obs_t) > self.cfg.max_frame_age_s
+        ):
+            wait_for = getattr(self.ring, "wait_for", None)
+            fresh = (
+                await wait_for(lambda f: max(f.t, f.meta.get("verified_t", f.t)) > obs_t, timeout=2.0)
+                if callable(wait_for)
+                else None
+            )
+            if fresh is not None:
+                frames = self.ring.latest(self.cfg.frames_per_turn)
+                frame = frames[-1]
+                request_t = self.clock.now()
+                obs_t = max(frame.t, frame.meta.get("verified_t", frame.t))
+            else:
+                age = request_t - obs_t
+                self._capture_stalled = f"Screen capture stalled (last frame {age:.1f}s old)"
+                self.print(f"CAPTURE STALLED: {self._capture_stalled}")
+                self._log("capture_stalled", turn=turn, frame_age_s=round(age, 2))
+                return 0, True
         # feedback clock: this request includes the frames that showed earlier effects
         for t in self.timings:
             if t.app_response_t is not None and t.feedback_t is None and t.extra.get("app_frame_seq", 1 << 30) <= frame.seq:
                 t.feedback_t = request_t
+        causal_note: str | None = None
+        if not self.cfg.dry_run and self._last_turn_dispatch_t is not None:
+            delta_ms = round((obs_t - self._last_turn_dispatch_t) * 1000)
+            if delta_ms >= 0:
+                effect = "screen updated" if self._last_turn_changed else "no visible change yet"
+                causal_note = f"Last action ran {delta_ms} ms before this screenshot ({effect})."
+            else:
+                causal_note = (
+                    "Note: this screenshot was captured before your last action finished — "
+                    "its effect is not visible here yet; do not repeat it."
+                )
         cursor_px = self._cursor_px(frame)
         self._turn_window = self._read_active_window()
         self._turn_focus_changed = False
@@ -621,7 +682,9 @@ class Brain:
             space=self.space,
             tools=bool(self.tools),
             later=bool(self._talk),
+            causal_note=causal_note,
         )
+        sent_feedback = list(self.feedback)
         self.feedback = []
         images = list(frames) + self.extra_images
         self.extra_images = []
@@ -740,6 +803,8 @@ class Brain:
             if isinstance(exc, Exception):
                 self.print(f"provider error: {type(exc).__name__}: {str(exc)[:300]}")
                 self._log("provider_error", error=str(exc)[:500])
+            if sent_feedback:
+                self.feedback = sent_feedback + [f for f in self.feedback if f not in sent_feedback]
             children = [disp_task, *assessments, *watchers]
             for child in children:
                 child.cancel()
@@ -768,9 +833,16 @@ class Brain:
             ttft_ms=ttft,
             input_tokens=getattr(pt, "input_tokens", None),
             output_tokens=getattr(pt, "output_tokens", None),
+            cached_tokens=getattr(pt, "cached_tokens", None),
         )
+        if stopped and n_cmds == 0 and sent_feedback:
+            self.feedback = sent_feedback + [f for f in self.feedback if f not in sent_feedback]
         if self.tools:
             self._remember_turn(turn, Message("user", context, images=(frame,)), self.confirmed[done_before:])
+            if getattr(self.provider, "had_bad_json", False):
+                self.feedback.append(
+                    "One tool call had invalid JSON arguments and did not run; check the screenshot before retrying."
+                )
         self._notice_repeats(typed)
         self._notice_same_turn(frame)
         unknown = [p for p in parser.prose if self.tools and p.startswith(NO_SUCH_TOOL)]
@@ -800,7 +872,7 @@ class Brain:
         """The first turn, which has the task, and the latest ones; pictures only for the last few."""
         # A local server reads everything after a change again, so what is old
         # goes a few at a time and not one every turn.
-        blind = _left_out(len(self._talk), EARLIER_SCREENS, 2)
+        blind = _left_out(len(self._talk), self.cfg.earlier_screens, max(1, self.cfg.screen_drop_step))
         gone = _left_out(len(self._talk) - 1, EARLIER_TURNS, 10)
         return [replace(m, content="[old screenshot left out]\n" + m.content, images=()) if m.images and i < blind else m
                 for i, turn in enumerate(self._talk) if i == 0 or i > gone for m in turn]
@@ -924,6 +996,11 @@ class Brain:
     # -------------------------------------------------------------------- run
     async def run(self, task: str) -> RunResult:
         self.task, self._talk = task, []
+        self._capture_stalled = None
+        self._last_turn_dispatch_t = None
+        self._last_turn_changed = None
+        self._steered.clear()
+        self._pending_steer.clear()
         start = self.clock.now()
         if self.tasks.active() is None:
             self.tasks.add(task, activate=True)
@@ -949,12 +1026,33 @@ class Brain:
                 released = self.executor.release_all()
                 if released:
                     self.print(f"released held input: {' '.join(e.describe() for e in released)}")
-                self.print("interrupted: waiting for the user to be idle for 1.5 s")
-                while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
-                    await asyncio.sleep(0.1)
-                self.interrupted.clear()
-                self.user_took_over.clear()
-                self.feedback.append("The user interrupted; re-check the screen before acting.")
+                if self._steered.is_set() and not self.user_took_over.is_set():
+                    steers = list(self._pending_steer)
+                    self._pending_steer.clear()
+                    self._steered.clear()
+                    self.interrupted.clear()
+                    self._done_summary = None
+                    if steers:
+                        joined = "; ".join(steers)
+                        self.task = f"{self.task} — correction: {joined}"
+                        self.feedback.append(
+                            f"User mid-task steering (overrides conflicting earlier instructions): {joined!r}"
+                        )
+                        self.print(f"steered mid-task: {joined!r}")
+                else:
+                    self.print("interrupted: waiting for the user to be idle for 1.5 s")
+                    while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
+                        await asyncio.sleep(0.1)
+                    self.interrupted.clear()
+                    self.user_took_over.clear()
+                    self._steered.clear()
+                    self._done_summary = None
+                    if not self.cfg.dry_run and callable(getattr(self.ring, "wait_for", None)):
+                        resume_t = self.clock.now()
+                        await self.ring.wait_for(lambda f: f.t > resume_t, timeout=1.5)
+                    self.feedback.append(
+                        "User control ended. Work from this fresh screenshot and never replay cancelled input."
+                    )
             turn += 1
             early = None
             if (
@@ -993,6 +1091,10 @@ class Brain:
                 result.status, result.error = "error", f"{type(exc).__name__}: {str(exc)[:300]}"
                 break
             result.commands += n
+            if self._capture_stalled is not None:
+                result.status = "error"
+                result.error = self._capture_stalled
+                break
             if self._shield_blocked is not None:
                 result.status = "stopped"
                 result.summary = f"blocked by privacy shield: {self._shield_blocked}"
@@ -1000,7 +1102,7 @@ class Brain:
             if stopped and self.killswitch.stopped:
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
-            if self._done_summary is not None:
+            if self._done_summary is not None and not self._steered.is_set():
                 summary = self._done_summary
                 p, changed = (await self._verify_done(summary)) if self.cfg.verify_done else (None, True)
                 result.verified_p = p
@@ -1049,6 +1151,12 @@ class Brain:
                 break
             # Let the screen react before the next observation.
             changed = await self._settle()
+            if self._turn_mutated and self._last_dispatch_t is not None:
+                self._last_turn_dispatch_t = self._last_dispatch_t
+                self._last_turn_changed = changed
+            else:
+                self._last_turn_dispatch_t = None
+                self._last_turn_changed = None
             if not self.cfg.dry_run and self._turn_mutated and not changed and self._last_mutating_cmd is not None:
                 self.feedback.append(
                     f"No screen change detected after {self._last_mutating_cmd.as_written} "

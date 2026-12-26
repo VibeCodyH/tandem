@@ -123,6 +123,7 @@ Rules:
 - Make only the next few calls you are confident about (at most 6), then stop. You will get a fresh screenshot showing the result.
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
 - Start from what the newest screenshot shows: check that your last calls did what you wanted. If they changed nothing, do something else instead of repeating them.
+- If a page or dialog is still loading (spinner or blank content), call wait instead of clicking again.
 - Old screenshots disappear. Before you leave a screen with a value you need later, write it in a short message next to your calls.
 - To replace what a field holds: click it with count 3, then type.
 - {keys}
@@ -177,6 +178,7 @@ def build_context(
     space: str = "pixels",
     tools: bool = False,
     later: bool = False,
+    causal_note: str | None = None,
 ) -> str:
     """later: the model sees what it did as a conversation, so this message
     leaves that out. No task means the conversation has that as well."""
@@ -196,6 +198,8 @@ def build_context(
     if grid:
         screen += "; write every X Y on the 0-1000 grid"
     lines.append(screen)
+    if causal_note:
+        lines.append(causal_note)
     if cursor_px is not None:
         cx, cy = cursor_px
         if grid:

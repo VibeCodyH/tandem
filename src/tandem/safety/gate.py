@@ -41,6 +41,11 @@ CONFIRM_COMBOS = [
     {"control", "q"},
     {"option", "f4"},
 ]
+# Tandem's own global summon / toggle shortcuts — the agent must never press them.
+SELF_SHORTCUTS = [
+    {"option", "space"},
+    {"cmd", "option", "f"},
+]
 SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown", "home", "end", "space"}
 # Navigation / clipboard / view combos that cannot send, delete or buy anything.
 SAFE_COMBOS = [
@@ -120,6 +125,8 @@ class SafetyGate:
         if cmd.verb == "press":
             keys = {k.removeprefix("right") if k.startswith("right") and k != "right" else k
                     for k in cmd.args["keys"]}
+            if any(c == keys for c in SELF_SHORTCUTS):
+                return Verdict("deny", f"Tandem's own shortcut {'+'.join(cmd.args['keys'])}")
             if {"cmd", "v"} <= keys or {"control", "v"} <= keys:
                 return Verdict("confirm", "clipboard contents are unknown")
             if any(c <= keys for c in CONFIRM_COMBOS):

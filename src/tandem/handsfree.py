@@ -43,6 +43,7 @@ FASTER, SLOWER = {"faster", "speed up", "go faster"}, {"slower", "slow down", "g
 SCROLLING = re.compile(r"^(?:start|keep|continue) scrolling(?: (down|up|left|right))?$")
 HELP = {"what can i say", "help", "show commands", "show help", "list commands"}
 REPEAT = {"again", "do that again", "repeat", "repeat that", "one more time", "same again"}
+STEER_PREFIX = re.compile(r"^(?:wait|actually|no|instead)\b[\s,]+(.+)", re.I)
 HESITATION = re.compile(r"^(?:(?:um+|uh+|er+|erm|hmm+|mm+)\b[\s,.]*)+", re.I)
 FILLER = re.compile(r"^(?:(?:um+|uh+|er+|erm|hmm+|mm+|so|well|okay|ok|now)\b[\s,.]+)+", re.I)
 
@@ -206,7 +207,13 @@ class HandsFree:
         if scrolling and said in FASTER | SLOWER:
             return Intent("speed", count=1 if said in FASTER else -1)
         if busy:
-            return Intent("command", text) if addressed else Intent("ignore", "still working")
+            if addressed:
+                return Intent("command", text)
+            sm = STEER_PREFIX.match(said)
+            if sm and len(sm.group(1).split()) >= 2:
+                steered = STEER_PREFIX.sub(r"\1", text, count=1).strip()
+                return Intent("command", steered or sm.group(1))
+            return Intent("ignore", "still working")
         if said in HELP:
             return Intent("help")
         if said in DICTATE:

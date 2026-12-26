@@ -2,23 +2,61 @@
 from __future__ import annotations
 
 import io
+import math
+import re
 
 from PIL import Image, ImageChops, ImageStat
 
 THUMB = (96, 60)
 
 
-def fit_size(width: int, height: int, max_edge: int) -> tuple[int, int]:
-    """Size with the long edge capped at max_edge, aspect kept, never upscaled."""
+def align_for_model(model: str) -> int:
+    """Vision patch-merge stride (32 px for Qwen3-VL / Holo / Tandem-4B, else 1)."""
+    low = (model or "").lower().replace("_", "-")
+    if re.search(r"qwen3|holo-?[34]|tandem-?(?:holo|4b|9b|35b|cu|computer-?use)|northcua", low):
+        return 32
+    return 1
+
+
+def _snap_dim(v: int, align: int, limit: int) -> int:
+    if limit < align:
+        return max(1, min(v, limit))
+    cap = (limit // align) * align
+    snapped = max(align, round(v / align) * align)
+    return min(cap, snapped)
+
+
+def fit_size(width: int, height: int, max_edge: int, *, align: int = 1) -> tuple[int, int]:
+    """Size with the long edge capped at max_edge, aspect kept, never upscaled.
+
+    When `align > 1` (e.g. 32 for Qwen3-VL / Holo / Tandem-4B vision patch
+    stride), snap both dimensions to multiples of `align` <= `max_edge` while
+    minimizing aspect-ratio distortion.
+    """
     long_edge = max(width, height)
     if long_edge <= max_edge:
-        return width, height
-    s = max_edge / long_edge
-    return max(1, round(width * s)), max(1, round(height * s))
+        w, h = width, height
+    else:
+        s = max_edge / long_edge
+        w, h = max(1, round(width * s)), max(1, round(height * s))
+    if align > 1 and min(width, height) >= align and max_edge >= align:
+        target_ratio = width / max(1, height)
+        cap = (max_edge // align) * align
+        if w >= h:
+            w = _snap_dim(w, align, max_edge)
+            lo = max(align, (h // align) * align)
+            hi = min(cap, lo + align)
+            h = min((lo, hi), key=lambda c: abs(math.log((w / c) / target_ratio)))
+        else:
+            h = _snap_dim(h, align, max_edge)
+            lo = max(align, (w // align) * align)
+            hi = min(cap, lo + align)
+            w = min((lo, hi), key=lambda c: abs(math.log((c / h) / target_ratio)))
+    return w, h
 
 
-def downscale(img: Image.Image, max_edge: int) -> Image.Image:
-    size = fit_size(img.width, img.height, max_edge)
+def downscale(img: Image.Image, max_edge: int, *, align: int = 1) -> Image.Image:
+    size = fit_size(img.width, img.height, max_edge, align=align)
     if size == img.size:
         return img
     return img.resize(size, Image.Resampling.BILINEAR)
