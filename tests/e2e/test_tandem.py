@@ -277,7 +277,14 @@ def test_typed_text_arrives_whole(launch, hands, kind):
     r = ready(app)
     x, y, w, h = app.geom()["text-field"]
     wx, wy = app.window_pos()
-    hands.pointing.number([aiming.control_at(r.targets, wx + x + w / 2, wy + y + h / 2)])
+    cx, cy = wx + x + w / 2, wy + y + h / 2
+    target = aiming.control_at(r.targets, cx, cy)
+    deadline = time.monotonic() + 3.0
+    while target is None and time.monotonic() < deadline:
+        time.sleep(0.15)
+        target = aiming.control_at(read_window(r.window).targets, cx, cy)
+    assert target is not None, f"text-field control not found at ({cx:.0f},{cy:.0f})"
+    hands.pointing.number([target])
     hands.say("1")
     time.sleep(0.3)
     text = lambda: ([""] + [e["text"] for e in app.log() if e["widget"] == "text-field" and e["event"] == "changed"])[-1]
@@ -308,7 +315,14 @@ def test_signs_and_letters_that_are_not_on_the_keyboard_arrive(launch, hands, ki
     r = ready(app)
     x, y, w, h = app.geom()["text-field"]
     wx, wy = app.window_pos()
-    hands.pointing.number([aiming.control_at(r.targets, wx + x + w / 2, wy + y + h / 2)])
+    cx, cy = wx + x + w / 2, wy + y + h / 2
+    target = aiming.control_at(r.targets, cx, cy)
+    deadline = time.monotonic() + 3.0
+    while target is None and time.monotonic() < deadline:
+        time.sleep(0.15)
+        target = aiming.control_at(read_window(r.window).targets, cx, cy)
+    assert target is not None, f"text-field control not found at ({cx:.0f},{cy:.0f})"
+    hands.pointing.number([target])
     hands.say("1")
     time.sleep(0.3)
     text = lambda: ([""] + [e["text"] for e in app.log() if e["widget"] == "text-field" and e["event"] == "changed"])[-1]
@@ -330,7 +344,14 @@ def test_the_first_letter_is_never_lost(launch, hands):
     r = ready(app)
     x, y, w, h = app.geom()["text-field"]
     wx, wy = app.window_pos()
-    hands.pointing.number([aiming.control_at(r.targets, wx + x + w / 2, wy + y + h / 2)])
+    cx, cy = wx + x + w / 2, wy + y + h / 2
+    target = aiming.control_at(r.targets, cx, cy)
+    deadline = time.monotonic() + 3.0
+    while target is None and time.monotonic() < deadline:
+        time.sleep(0.15)
+        target = aiming.control_at(read_window(r.window).targets, cx, cy)
+    assert target is not None, f"text-field control not found at ({cx:.0f},{cy:.0f})"
+    hands.pointing.number([target])
     hands.say("1")
     time.sleep(0.3)
     busy = [subprocess.Popen(["sh", "-c", "while :; do :; done"]) for _ in range(2 * len(os.sched_getaffinity(0)))]
