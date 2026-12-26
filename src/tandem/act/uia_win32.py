@@ -49,6 +49,7 @@ UIA_INVOKE_PATTERN = 10000
 UIA_VALUE_PATTERN = 10002
 UIA_SELECTION_ITEM_PATTERN = 10010
 UIA_TOGGLE_PATTERN = 10015
+UIA_SCROLL_ITEM_PATTERN = 10017
 
 
 def _clean_text(val: Any) -> str:
@@ -344,11 +345,15 @@ def element_chain(gx: float, gy: float, depth: int = 4) -> list[Any]:
 
 
 def press(element: Any) -> bool:
-    """Invoke or toggle a UIA element directly."""
+    """Invoke, toggle, or select a UIA element directly without moving the pointer."""
     elem = getattr(element, "ref", None)
     if elem is None:
         return False
-    for pid, method in ((UIA_INVOKE_PATTERN, "Invoke"), (UIA_TOGGLE_PATTERN, "Toggle")):
+    for pid, method in (
+        (UIA_INVOKE_PATTERN, "Invoke"),
+        (UIA_TOGGLE_PATTERN, "Toggle"),
+        (UIA_SELECTION_ITEM_PATTERN, "Select"),
+    ):
         pat = _get_pattern(elem, pid)
         if pat is not None:
             try:
@@ -357,6 +362,51 @@ def press(element: Any) -> bool:
             except Exception:
                 pass
     return False
+
+
+def focus(element: Any) -> bool:
+    """Give keyboard focus to a UIA element without moving the pointer."""
+    elem = getattr(element, "ref", None)
+    if elem is None:
+        return False
+    try:
+        elem.SetFocus()
+        return True
+    except Exception:
+        return False
+
+
+def set_value(element: Any, text: str) -> bool:
+    """Set ValuePattern on a writable, non-password Windows UIA field."""
+    elem = getattr(element, "ref", None)
+    role = str(getattr(element, "role", "") or "").lower()
+    if elem is None or role == "password text" or getattr(element, "read_only", False):
+        return False
+    if bool(_prop(elem, "CurrentIsPassword", False)):
+        return False
+    pat = _get_pattern(elem, UIA_VALUE_PATTERN)
+    if pat is None or bool(_prop(pat, "CurrentIsReadOnly", False)):
+        return False
+    try:
+        pat.SetValue(text)
+        return True
+    except Exception:
+        return False
+
+
+def scroll_to(element: Any) -> bool:
+    """Scroll a Windows UIA element into view without moving the pointer."""
+    elem = getattr(element, "ref", None)
+    if elem is None:
+        return False
+    pat = _get_pattern(elem, UIA_SCROLL_ITEM_PATTERN)
+    if pat is None:
+        return False
+    try:
+        pat.ScrollIntoView()
+        return True
+    except Exception:
+        return False
 
 
 def is_available() -> bool:

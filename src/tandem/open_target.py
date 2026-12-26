@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import ipaddress
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlsplit
 
 SITE_ALIASES: dict[str, str] = {
     "x": "https://x.com",
@@ -196,6 +197,47 @@ def find_desktop_app(said: str, apps: list[DesktopApp] | None = None) -> Desktop
         found = [a for n, a in names if test(n, a)]
         if found:
             return min(found, key=lambda a: len(a.name))
+    return None
+
+
+_BLOCKED_SCHEMES = frozenset({"file", "javascript", "data", "vbscript", "blob", "ftp", "ftps", "ssh", "telnet", "chrome", "about"})
+_INTERNAL_SUFFIXES = (".localhost", ".local", ".lan", ".internal", ".home.arpa", ".localdomain")
+
+
+def validate_open_url(target: str) -> str | None:
+    """Validate a model-emitted `open` target against SSRF / non-HTTPS URL risks.
+
+    Returns a refusal reason string if the target is a disallowed URL, or None if
+    it is a safe public HTTPS URL or a normal app/site alias.
+    """
+    raw = (target or "").strip().strip('"').strip("'")
+    if not raw:
+        return "empty open target"
+    low = raw.lower()
+
+    # Catch explicit scheme URLs (including schemeless-host schemes like javascript: / file: / data:)
+    scheme_m = re.match(r"^([a-z][a-z0-9+.-]*):", low)
+    is_url = "://" in raw or (scheme_m is not None and scheme_m.group(1) in (_BLOCKED_SCHEMES | {"http", "https"}))
+    if not is_url and not _DOMAIN_RE.match(raw):
+        return None  # app name or site alias (handled by resolve_open_target)
+
+    candidate = raw if is_url else f"https://{raw}"
+    parsed = urlsplit(candidate)
+    scheme = (parsed.scheme or "").lower()
+    if scheme != "https":
+        return f"only https:// URLs are allowed (got {scheme or 'unknown'}://)"
+    if parsed.username or parsed.password or "@" in (parsed.netloc or ""):
+        return "URLs with embedded credentials are not allowed"
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return "URL is missing a hostname"
+    try:
+        ipaddress.ip_address(host)
+        return f"raw IP URLs are not allowed ({host})"
+    except ValueError:
+        pass
+    if host == "localhost" or any(host.endswith(suf) for suf in _INTERNAL_SUFFIXES) or "." not in host:
+        return f"local or internal hostname is not allowed ({host})"
     return None
 
 

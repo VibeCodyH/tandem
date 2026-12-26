@@ -96,6 +96,7 @@ def engine_stub(monkeypatch):
 
     monkeypatch.setattr(mod, "UserInputMonitor", FakeMonitor)
     monkeypatch.setattr(mod, "focus_last_window", lambda: None)
+    monkeypatch.setattr(mod, "system_audio_playing", lambda: False)
     monkeypatch.setattr(mod.Marks, "show", lambda self, style, marks: None)
     prefs = {**default_ui_prefs(), "mode": "drive", "speak_replies": True}
     eng = mod.TandemEngine(prefs)

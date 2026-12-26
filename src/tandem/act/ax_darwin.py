@@ -350,3 +350,68 @@ def still_there(target: Any, win: WindowInfo, *, _as_mod: Any = None) -> Any:
         return now if _on_screen([now]) else None
     except Exception:
         return None
+
+
+def press(element: Any, *, _as_mod: Any = None) -> bool:
+    """Press/activate a macOS AXUIElement directly without moving the pointer."""
+    elem = getattr(element, "ref", None)
+    if elem is None:
+        return False
+    try:
+        AS = _as_mod
+        if AS is None:
+            import ApplicationServices as AS  # type: ignore[no-redef]
+        _set_ax_timeout(AS, elem)
+        return AS.AXUIElementPerformAction(elem, "AXPress") == 0
+    except Exception:
+        return False
+
+
+def focus(element: Any, *, _as_mod: Any = None) -> bool:
+    """Give keyboard focus to a macOS AXUIElement without moving the pointer."""
+    elem = getattr(element, "ref", None)
+    if elem is None:
+        return False
+    try:
+        AS = _as_mod
+        if AS is None:
+            import ApplicationServices as AS  # type: ignore[no-redef]
+        _set_ax_timeout(AS, elem)
+        return AS.AXUIElementSetAttributeValue(elem, "AXFocused", True) == 0
+    except Exception:
+        return False
+
+
+def set_value(element: Any, text: str, *, _as_mod: Any = None) -> bool:
+    """Set AXValue on a writable, non-password macOS text control."""
+    elem = getattr(element, "ref", None)
+    role = str(getattr(element, "role", "") or "").lower()
+    if elem is None or role in {"password text", "axsecuretextfield"} or getattr(element, "read_only", False):
+        return False
+    try:
+        AS = _as_mod
+        if AS is None:
+            import ApplicationServices as AS  # type: ignore[no-redef]
+        _set_ax_timeout(AS, elem)
+        if _attr(AS, elem, "AXRole") == "AXSecureTextField" or _attr(AS, elem, "AXSubrole") == "AXSecureTextField":
+            return False
+        if _is_settable(AS, elem, "AXValue") is False:
+            return False
+        return AS.AXUIElementSetAttributeValue(elem, "AXValue", text) == 0
+    except Exception:
+        return False
+
+
+def scroll_to(element: Any, *, _as_mod: Any = None) -> bool:
+    """Scroll a macOS AXUIElement into view without moving the pointer."""
+    elem = getattr(element, "ref", None)
+    if elem is None:
+        return False
+    try:
+        AS = _as_mod
+        if AS is None:
+            import ApplicationServices as AS  # type: ignore[no-redef]
+        _set_ax_timeout(AS, elem)
+        return AS.AXUIElementPerformAction(elem, "AXScrollToVisible") == 0
+    except Exception:
+        return False

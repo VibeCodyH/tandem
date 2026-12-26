@@ -120,23 +120,130 @@ def element_chain(gx: float, gy: float, depth: int = 4) -> list[AXElement]:
     return chain
 
 
-def press(element: AXElement) -> bool:
-    """Press/click the element via Accessibility (live mode only). True on success."""
-    if sys.platform == "win32":
+def _is_password_element(element: object) -> bool:
+    role = str(getattr(element, "role", "") or "").lower()
+    return role in {"password text", "axsecuretextfield"}
+
+
+def _linux_press(ref: object) -> bool:
+    from .atspi import CLICK_ACTIONS
+
+    try:
+        n = int(ref.get_n_actions())
+        if n <= 0:
+            return False
+        chosen = 0
+        if hasattr(ref, "get_action_name"):
+            for i in range(n):
+                if (ref.get_action_name(i) or "").lower() in CLICK_ACTIONS:
+                    chosen = i
+                    break
+        return bool(ref.do_action(chosen))
+    except Exception:
+        return False
+
+
+def _linux_focus(ref: object) -> bool:
+    try:
+        comp = ref.get_component_iface() if hasattr(ref, "get_component_iface") else ref
+        return bool(comp is not None and comp.grab_focus())
+    except Exception:
+        return False
+
+
+def _linux_set_value(ref: object, text: str) -> bool:
+    try:
+        if hasattr(ref, "get_role_name") and (ref.get_role_name() or "").lower() == "password text":
+            return False
+        ed = ref.get_editable_text_iface() if hasattr(ref, "get_editable_text_iface") else ref
+        if ed is None or not hasattr(ed, "set_text_contents"):
+            return False
+        return bool(ed.set_text_contents(text))
+    except Exception:
+        return False
+
+
+def _linux_scroll_to(ref: object) -> bool:
+    try:
+        comp = ref.get_component_iface() if hasattr(ref, "get_component_iface") else ref
+        if comp is None or not hasattr(comp, "scroll_to"):
+            return False
+        scroll_any = 0
+        try:
+            from .atspi import _atspi
+
+            scroll_any = _atspi().ScrollType.ANYWHERE
+        except Exception:
+            pass
+        return bool(comp.scroll_to(scroll_any))
+    except Exception:
+        return False
+
+
+def press(element: object, *, _platform: str | None = None) -> bool:
+    """Press/click an AXElement or Target via Accessibility without moving the pointer."""
+    if element is None or getattr(element, "ref", None) is None:
+        return False
+    plat = sys.platform if _platform is None else _platform
+    if plat == "win32":
         from .uia_win32 import press as _press_win32
 
         return _press_win32(element)
-    if sys.platform != "darwin":
-        try:
-            return element.ref.get_n_actions() > 0 and bool(element.ref.do_action(0))
-        except Exception:
-            return False
-    try:
-        import ApplicationServices as AS
+    if plat == "darwin":
+        from .ax_darwin import press as _press_darwin
 
-        return AS.AXUIElementPerformAction(element.ref, "AXPress") == 0
-    except Exception:
+        return _press_darwin(element)
+    return _linux_press(element.ref)
+
+
+def focus(element: object, *, _platform: str | None = None) -> bool:
+    """Give keyboard focus to an AXElement or Target without moving the pointer."""
+    if element is None or getattr(element, "ref", None) is None:
         return False
+    plat = sys.platform if _platform is None else _platform
+    if plat == "win32":
+        from .uia_win32 import focus as _focus_win32
+
+        return _focus_win32(element)
+    if plat == "darwin":
+        from .ax_darwin import focus as _focus_darwin
+
+        return _focus_darwin(element)
+    return _linux_focus(element.ref)
+
+
+def set_value(element: object, text: str, *, _platform: str | None = None) -> bool:
+    """Set the text of a writable, non-password control directly via Accessibility."""
+    if element is None or getattr(element, "ref", None) is None:
+        return False
+    if _is_password_element(element) or getattr(element, "read_only", False):
+        return False
+    plat = sys.platform if _platform is None else _platform
+    if plat == "win32":
+        from .uia_win32 import set_value as _set_value_win32
+
+        return _set_value_win32(element, text)
+    if plat == "darwin":
+        from .ax_darwin import set_value as _set_value_darwin
+
+        return _set_value_darwin(element, text)
+    return _linux_set_value(element.ref, text)
+
+
+def scroll_to(element: object, *, _platform: str | None = None) -> bool:
+    """Scroll an AXElement or Target into view via Accessibility."""
+    if element is None or getattr(element, "ref", None) is None:
+        return False
+    plat = sys.platform if _platform is None else _platform
+    if plat == "win32":
+        from .uia_win32 import scroll_to as _scroll_win32
+
+        return _scroll_win32(element)
+    if plat == "darwin":
+        from .ax_darwin import scroll_to as _scroll_darwin
+
+        return _scroll_darwin(element)
+    return _linux_scroll_to(element.ref)
 
 
 def is_trusted() -> bool:

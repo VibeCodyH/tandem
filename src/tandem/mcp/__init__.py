@@ -134,17 +134,24 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("tasks")
 
     @m.tool()
-    async def tandem_act(lines: list[str]) -> list[str]:
-        """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels."""
-        return await bridge.call("act", lines=lines)
+    async def tandem_act(lines: list[str], observation_id: str | None = None) -> list[str]:
+        """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels.
+        Pass `observation_id` from the latest `tandem_observe` call to guarantee single-use freshness (30s TTL)."""
+        kwargs = {"lines": lines}
+        if observation_id is not None:
+            kwargs["observation_id"] = observation_id
+        return await bridge.call("act", **kwargs)
 
     @m.tool()
-    async def tandem_point(instruction: str) -> list[str]:
+    async def tandem_point(instruction: str, observation_id: str | None = None) -> list[str]:
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
         Its clicks, moves and scrolls run through safety in the current mode. Needs TANDEM_POINTER
         and a client capturing one target app."""
         quoted = instruction.replace("\\", "\\\\").replace('"', '\\"')
-        return await bridge.call("act", lines=[f'point "{quoted}"'])
+        kwargs = {"lines": [f'point "{quoted}"']}
+        if observation_id is not None:
+            kwargs["observation_id"] = observation_id
+        return await bridge.call("act", **kwargs)
 
     @m.tool()
     async def tandem_decide(questions: list[Decision]) -> list[dict]:

@@ -18,6 +18,7 @@ from typing import Any
 
 from ..capture.displays import get_tandem_window_pos, list_displays, move_tandem_window, pick_display
 from ..config import load_config
+from ..handsfree import required_confirm_verb
 from ..providers.discovery import CURATED_LIVE_MODELS, CURATED_PLANNER_MODELS
 from .engine import TandemEngine
 from .ipc import IPCServer
@@ -671,6 +672,7 @@ class SettingsDialog(QDialog):
 
         self.mode_cb = QComboBox()
         self.mode_cb.addItem("Drive (real mouse & keyboard)", "drive")
+        self.mode_cb.addItem("Background (pointer stays yours)", "background")
         self.mode_cb.addItem("Dry-run (safe preview)", "dry-run")
         idx_m = self.mode_cb.findData(self.prefs.get("mode", "drive"))
         if idx_m >= 0:
@@ -749,6 +751,26 @@ class SettingsDialog(QDialog):
             "How long Tandem waits for your yes or no before it does nothing."
         )
         _labeled_row(aform, "Confirmation time:", self.confirm_time_cb)
+
+        self.takeover_cb = QComboBox()
+        self.takeover_cb.addItem("Normal (60 px movement pauses Tandem)", "normal")
+        self.takeover_cb.addItem("Assistive (140 px, tremor-friendly)", "assistive")
+        self.takeover_cb.addItem("Controller / Head-tracker (absorbs slow drift)", "controller")
+        self.takeover_cb.addItem("Keys & clicks only (ignore pointer movement)", "keys_only")
+        idx_t = self.takeover_cb.findData(str(self.prefs.get("pointer_takeover", "normal")))
+        self.takeover_cb.setCurrentIndex(idx_t if idx_t >= 0 else 0)
+        self.takeover_cb.setAccessibleName("Pointer takeover sensitivity")
+        self.takeover_cb.setAccessibleDescription(
+            "How much mouse or head-tracker movement pauses Tandem when you take over."
+        )
+        _labeled_row(aform, "Pointer takeover:", self.takeover_cb)
+
+        self.strict_verb_chk = QCheckBox('Require action verb to confirm ("yes, send" / "yes, delete")')
+        self.strict_verb_chk.setChecked(bool(self.prefs.get("strict_verb_confirm", False)))
+        self.strict_verb_chk.setAccessibleDescription(
+            "For high-risk actions like send, pay, or delete, require saying the action verb instead of just confirm."
+        )
+        aform.addRow(self.strict_verb_chk)
 
         corr_box = QWidget()
         corr_lay = QVBoxLayout(corr_box)
@@ -964,6 +986,8 @@ class SettingsDialog(QDialog):
         self.prefs["speak_replies"] = self.speak_chk.isChecked()
         self.prefs["end_silence_ms"] = int(self.patience_cb.currentData() or 900)
         self.prefs["confirm_timeout_s"] = int(self.confirm_time_cb.currentData() or 60)
+        self.prefs["pointer_takeover"] = str(self.takeover_cb.currentData() or "normal")
+        self.prefs["strict_verb_confirm"] = self.strict_verb_chk.isChecked()
         corrections: dict[str, str] = {}
         for row in range(self.corrections_table.rowCount()):
             heard_item = self.corrections_table.item(row, 0)
@@ -1314,7 +1338,9 @@ class TandemWindow(QWidget):
             self.input_edit.setFocus()
 
     def _confirm_text(self) -> str:
-        return f'{self._confirm_summary} ({self._confirm_remaining}s)\nSay "confirm" or "no"'
+        verb = required_confirm_verb(self._confirm_summary) if self.prefs.get("strict_verb_confirm", False) else None
+        prompt = f'Say "yes, {verb}" or "no"' if verb else 'Say "confirm" or "no"'
+        return f"{self._confirm_summary} ({self._confirm_remaining}s)\n{prompt}"
 
     def _tick_anim(self) -> None:
         if not self.isVisible():
@@ -1503,9 +1529,16 @@ class TandemWindow(QWidget):
         menu.addSeparator()
 
         mode = self.prefs.get("mode", "drive")
-        a_mode = QAction(f"Mode: {'Drive ✓' if mode == 'drive' else 'Dry-run'} (click to switch)", self)
-        a_mode.triggered.connect(lambda: self._set_mode("dry-run" if mode == "drive" else "drive"))
-        menu.addAction(a_mode)
+        mode_labels = {"drive": "Drive", "background": "Background", "dry-run": "Dry-run"}
+        mode_sub = menu.addMenu(f"Mode: {mode_labels.get(mode, mode)}")
+        for key, label in (
+            ("drive", "Drive (mouse & keyboard)"),
+            ("background", "Background (pointer stays yours)"),
+            ("dry-run", "Dry-run (safe preview)"),
+        ):
+            act = QAction(("✓ " if key == mode else "   ") + label, self)
+            act.triggered.connect(lambda _c=False, m=key: self._set_mode(m))
+            mode_sub.addAction(act)
 
         m_sub = menu.addMenu(f"Model: {self.prefs.get('provider', '')}")
         for spec in self._planner_models[:16]:
@@ -1546,7 +1579,12 @@ class TandemWindow(QWidget):
         save_ui_prefs(self.prefs)
         self.engine.update_prefs(self.prefs)
         self._rebuild_tray_menu()
-        self._set_substatus("Mode: Drive" if mode == "drive" else "Mode: Dry-run (preview)")
+        labels = {
+            "drive": "Mode: Drive",
+            "background": "Mode: Background (pointer stays yours)",
+            "dry-run": "Mode: Dry-run (preview)",
+        }
+        self._set_substatus(labels.get(mode, f"Mode: {mode}"))
 
     def _refresh_anchor_tooltip(self) -> None:
         if self.prefs.get("anchor_enabled"):

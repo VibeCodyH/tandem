@@ -17,6 +17,7 @@ from .marks import Marks
 from .qt import QObject, Signal
 
 from ..act import DryRunBackend, make_live_backend
+from ..act import ax as ax_actions
 from ..act.events import HeldState, OSEvent, plan_events
 from ..act.aim import aim, intended_control
 from ..act.ax import active_window, element_chain, query_actionable_elements
@@ -24,7 +25,7 @@ from ..act.executor import Executor, Stoppable, Stopped
 from ..act.interrupt import UserInputMonitor
 from ..act.mapping import Mapping
 from ..audio.listener import Listener
-from ..audio.sources import AudioStreamPlayer, Speaker, mic_chunks, pcm_rms, resample
+from ..audio.sources import AudioStreamPlayer, QuietWatch, Speaker, mic_chunks, pcm_rms, resample, system_audio_playing
 from ..audio.stt import STT, ParakeetLocalTranscription, make_stt
 from ..audio.vad import EnergyVAD
 from ..brain import Brain, BrainConfig
@@ -33,18 +34,19 @@ from ..capture.backends import make_backend
 from ..capture.capturer import Capturer
 from ..capture.displays import active_window_info, cursor_position, focus_last_window, pick_display
 from ..capture.gate import ChangeGate, align_for_model
+from ..capture.redact import collect_redactions
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..commands import POINTER, parse_line
 from ..config import Config, load_config, split_spec
 from ..decide import get_decider
-from ..handsfree import STOP, HandsFree, Intent, clean
+from ..handsfree import STOP, HandsFree, Intent, clean, required_confirm_verb
 from ..local_commands import try_local_command
 from ..pointing import Plan, Pointing
 from ..providers import get_provider
 from ..safety import KillSwitch, SafetyGate
 from ..safety.gate import DENY_TEXT, risky_control
-from ..safety.shield import sanitize_untrusted
+from ..safety.shield import reveal_hidden_chars, sanitize_untrusted
 from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..voice_setup import SetupError, set_autostart
@@ -63,10 +65,10 @@ TOLD_TO_STOP = "The user said stop. Do nothing until they ask for something."
 class _OverlayExecutor(Executor):
     """Executor wrapper that notifies the UI overlay right before each pointer action."""
 
-    def __init__(self, backend, clock, killswitch, *, live: bool, on_target):
-        super().__init__(backend, clock, killswitch, live=live)
+    def __init__(self, backend, clock, killswitch, *, live: bool, on_target, background: bool = False):
+        super().__init__(backend, clock, killswitch, live=live, background=background)
         self._on_target = on_target
-        if live:
+        if live and not background:
             self.aim = aim
 
     async def execute(self, cmd, frame):
@@ -121,6 +123,9 @@ class TandemEngine(QObject):
         self._fetch_gen: int = 0
         self._capturer: Capturer | None = None
         self._confirm_futs: dict[str, asyncio.Future] = {}
+        self._confirm_verb: str | None = None
+        self._quiet_probe = system_audio_playing
+        self._quiet_watch = QuietWatch(probe=lambda: self._quiet_probe())
         self._active_brain: Brain | None = None
         self._voice_on = False
         self._live_on = False
@@ -167,7 +172,10 @@ class TandemEngine(QObject):
 
     def _start_monitor(self) -> None:
         def on_user(kind: str) -> None:
-            if self._active_brain is not None and self.prefs.get("mode") == "drive":
+            mode = self.prefs.get("mode")
+            if mode == "background" and kind == "mouse_move":
+                return  # Background mode keeps the pointer free for the user.
+            if self._active_brain is not None and mode in {"drive", "background"}:
                 self._active_brain.interrupt(f"user {kind}")
                 self.log_line.emit(f"Paused: you took over ({kind})")
                 self.state_changed.emit("Paused")
@@ -182,7 +190,11 @@ class TandemEngine(QObject):
             self.log_line.emit("KILL SWITCH: Esc pressed twice — stopping everything!")
             self.stop_all()
 
-        self._monitor = UserInputMonitor(self._killswitch, on_user_input=on_user, on_kill=on_kill).start()
+        profile = str(self.prefs.get("pointer_takeover", "normal"))
+        mon = UserInputMonitor(self._killswitch, on_user_input=on_user, on_kill=on_kill)
+        if hasattr(mon, "set_profile"):
+            mon.set_profile(profile)
+        self._monitor = mon.start()
         if self._monitor.error:
             self.log_line.emit(f"Input monitor warning: {self._monitor.error}")
 
@@ -201,6 +213,8 @@ class TandemEngine(QObject):
         self.prefs.update(prefs)
         self._handsfree.corrections = dict(self.prefs.get("voice_corrections") or {})
         self._marks.large = bool(self.prefs.get("large_ui"))
+        if self._monitor is not None and "pointer_takeover" in prefs:
+            self._monitor.set_profile(str(self.prefs.get("pointer_takeover", "normal")))
 
     def _make_config(self) -> Config:
         cfg = load_config(
@@ -215,7 +229,7 @@ class TandemEngine(QObject):
         if custom_url:
             cfg.base_urls["openai-compatible"] = custom_url.rstrip("/")
         cfg.live_provider = self.prefs.get("live_provider", cfg.live_provider)
-        cfg.dry_run = self.prefs.get("mode", "dry-run") != "drive"
+        cfg.dry_run = self.prefs.get("mode", "dry-run") == "dry-run"
         cfg.runs_dir = str(Path.home() / ".local" / "share" / "tandem" / "runs")
         return cfg
 
@@ -385,7 +399,7 @@ class TandemEngine(QObject):
             await asyncio.gather(self._active_task, return_exceptions=True)
         self._cut_off = threading.Event()
         self._killswitch.reset()
-        if self.prefs.get("mode") == "drive":
+        if self.prefs.get("mode") in {"drive", "background"}:
             await asyncio.to_thread(focus_last_window)
         self._task_began = time.monotonic()
         task = asyncio.create_task(make())
@@ -448,6 +462,14 @@ class TandemEngine(QObject):
             self._handsfree.asleep = asleep
         await self._act_on(intent)
 
+    def _allow_voice_confirm(self) -> bool:
+        """Refuse spoken approval when external speaker audio was playing (QuietWatch)."""
+        if self.prefs.get("quiet_watch", True) and not self._quiet_watch.is_quiet():
+            self.log_line.emit("Voice confirmation blocked: audio is playing on speakers (click Confirm or pause audio)")
+            self.say_received.emit("Audio is playing on speakers — pause it or click Confirm.")
+            return False
+        return True
+
     async def _on_heard(self, transcript: str) -> None:
         if not transcript:
             self._show_resting_state()
@@ -457,6 +479,8 @@ class TandemEngine(QObject):
             busy=self._busy,
             confirming=bool(self._confirm_futs),
             scrolling=self._scroll_speed is not None,
+            confirm_verb=self._confirm_verb,
+            require_verb=bool(self.prefs.get("strict_verb_confirm", False)),
         )
         if self._handsfree.asleep and intent.kind != "wake":
             return  # never show or log what is said while asleep
@@ -465,6 +489,8 @@ class TandemEngine(QObject):
             self.log_line.emit(f"Heard: {len(transcript)} characters to type")  # the log is a file on disk
         else:
             self.log_line.emit(f"Heard: {transcript!r}" + (f" ({intent.text})" if intent.kind == "ignore" else ""))
+        if intent.kind == "yes" and self._confirm_futs and not self._allow_voice_confirm():
+            return
         await self._act_on(intent)
 
     async def _on_interrupt(self, transcript: str) -> None:
@@ -479,14 +505,24 @@ class TandemEngine(QObject):
         tail = said.split()[-1:]
 
         if self._confirm_futs:
-            intent = self._handsfree.route(transcript, busy=self._busy, confirming=True)
+            strict_verb = bool(self.prefs.get("strict_verb_confirm", False))
+            intent = self._handsfree.route(
+                transcript,
+                busy=self._busy,
+                confirming=True,
+                confirm_verb=self._confirm_verb,
+                require_verb=strict_verb,
+            )
             if intent.kind == "no" or tail == ["no"]:
                 if not (tail == ["no"] and re.search(r"\bno\b", spoken, re.I)):
                     self._speaker.stop()
                     await self._act_on(Intent("no"))
                 return
-            if intent.kind == "yes" or tail == ["confirm"]:
+            bare_confirm_ok = (tail == ["confirm"]) and not (strict_verb and self._confirm_verb)
+            if intent.kind == "yes" or bare_confirm_ok:
                 if not re.search(r"\bconfirm\b", spoken, re.I):
+                    if not self._allow_voice_confirm():
+                        return
                     self._speaker.stop()
                     await self._act_on(Intent("yes"))
                 return
@@ -524,7 +560,14 @@ class TandemEngine(QObject):
         tail = said.split()[-1:]
 
         if self._confirm_futs:
-            intent = self._handsfree.route(transcript, busy=self._busy, confirming=True)
+            strict_verb = bool(self.prefs.get("strict_verb_confirm", False))
+            intent = self._handsfree.route(
+                transcript,
+                busy=self._busy,
+                confirming=True,
+                confirm_verb=self._confirm_verb,
+                require_verb=strict_verb,
+            )
             if intent.kind == "no" or (over and tail == ["no"]):
                 if over and tail == ["no"] and re.search(r"\bno\b", spoken, re.I):
                     return False
@@ -533,9 +576,12 @@ class TandemEngine(QObject):
                 self.log_line.emit(f"Heard (early): {transcript!r}")
                 await self._act_on(Intent("no"))
                 return True
-            if intent.kind == "yes" or (over and tail == ["confirm"]):
+            bare_confirm_ok = (over and tail == ["confirm"]) and not (strict_verb and self._confirm_verb)
+            if intent.kind == "yes" or bare_confirm_ok:
                 if over and re.search(r"\bconfirm\b", spoken, re.I):
                     return False
+                if not self._allow_voice_confirm():
+                    return True
                 self._speaker.stop()
                 self.transcript_updated.emit(transcript)
                 self.log_line.emit(f"Heard (early): {transcript!r}")
@@ -641,9 +687,11 @@ class TandemEngine(QObject):
     # ------------------------------------------------- hands-free actions
     def _hands(self) -> tuple[Any, Executor]:
         """(backend, executor) for the current mode."""
-        live = self.prefs.get("mode", "dry-run") == "drive"
+        mode = self.prefs.get("mode", "dry-run")
+        live = mode in {"drive", "background"}
+        background = mode == "background"
         backend = self._get_live_backend() if live else DryRunBackend()
-        return backend, Executor(backend, SessionClock(), self._killswitch, live=live)
+        return backend, Executor(backend, SessionClock(), self._killswitch, live=live, background=background)
 
     async def _post(self, events: list[OSEvent], done: str) -> bool:
         backend, ex = self._hands()
@@ -696,6 +744,21 @@ class TandemEngine(QObject):
             return False
         self._last_plan = plan
         self._typed.clear()  # the click may have moved the caret
+        mode = self.prefs.get("mode", "dry-run")
+        if mode == "background":
+            if plan.clicks and plan.clicks[2] == "left" and plan.clicks[3] == 1 and plan.target is not None:
+                role = str(getattr(plan.target, "role", "") or "").lower()
+                if role in {"text", "entry", "password text", "spin button", "combo box"}:
+                    ok = await asyncio.to_thread(lambda: ax_actions.focus(plan.target) or ax_actions.press(plan.target))
+                else:
+                    ok = await asyncio.to_thread(ax_actions.press, plan.target)
+                if ok:
+                    self.log_line.emit(f"Instant (AX): {plan.summary}")
+                    self.state_changed.emit("Done")
+                    await self._renumber()
+                    return True
+            self._fail("Background mode could not click without moving the pointer. Switch to Drive mode for mouse clicks.")
+            return False
         done = await self._post(plan.events(), plan.summary)
         await self._renumber()
         return done
@@ -829,8 +892,8 @@ class TandemEngine(QObject):
         if cmd.verb in {"click", "double"} and frame is not None:
             named = cmd.control or self._control_name(cmd, frame)
             if named:
-                return f'{cmd.verb.replace("double", "double click")} "{sanitize_untrusted(named)[:60]}"'
-        return cmd.raw
+                return f'{cmd.verb.replace("double", "double click")} "{reveal_hidden_chars(sanitize_untrusted(named))[:60]}"'
+        return reveal_hidden_chars(cmd.raw)
 
     @staticmethod
     def _control_name(cmd, frame) -> str:
@@ -841,30 +904,44 @@ class TandemEngine(QObject):
         return t.name if t is not None else ""
 
     async def _ask(self, action: str, why: str = "") -> bool:
-        """Ask before `action`. Silence or window focus hijack means no."""
+        """Ask before `action`. Silence, speaker playback, or window focus hijack means no."""
         # Snapshot the target window before showing the prompt; this also caches
         # the target HWND/app for focus_last_window() on Windows and macOS.
         before_win = await asyncio.to_thread(active_window_info)
+        shown_action = reveal_hidden_chars(action)
         cid = f"cfm_{int(time.monotonic() * 1000)}"
         fut = self._loop.create_future()
         self._confirm_futs[cid] = fut
+        self._confirm_verb = required_confirm_verb(shown_action)
+        self._quiet_watch.reset()
+        stop_watch = asyncio.Event()
+        watch_task = (
+            asyncio.create_task(self._quiet_watch.watch(stop_watch, ignore=lambda: self._speaker.speaking))
+            if self.prefs.get("quiet_watch", True)
+            else None
+        )
         self.state_changed.emit("Waiting")
         seconds = max(10, int(self.prefs.get("confirm_timeout_s", 60)))
-        self.confirm_needed.emit(cid, f"{action} — {why}" if why else action, seconds)
+        self.confirm_needed.emit(cid, f"{shown_action} — {why}" if why else shown_action, seconds)
         if self.prefs.get("speak_replies"):
             # Keep the spoken prompt short and avoid speaking "confirm"/"no" so
             # Tandem's own TTS echo never collides with the user's barge-in answer.
-            self._speaker.say(f"Should I {action}?")
+            self._speaker.say(f"Should I {shown_action}?")
         try:
             approved = await asyncio.wait_for(fut, timeout=seconds)
         except TimeoutError:
             approved = False
             self._announce("No answer, so I did not do it.")
         finally:
+            stop_watch.set()
+            if watch_task is not None:
+                watch_task.cancel()
+                await asyncio.gather(watch_task, return_exceptions=True)
+            self._confirm_verb = None
             self._confirm_futs.pop(cid, None)
             self.confirm_cleared.emit()
             self.state_changed.emit("Working")
-        if approved and self.prefs.get("mode") == "drive":
+        if approved and self.prefs.get("mode") in {"drive", "background"}:
             await asyncio.to_thread(focus_last_window)  # answering with a button or key moved the focus to us
         if approved and before_win is not None:
             after_win = await asyncio.to_thread(active_window_info)
@@ -879,16 +956,20 @@ class TandemEngine(QObject):
         return bool(approved)
 
     async def _execute_task(self, text: str) -> None:
-        live_mode = self.prefs.get("mode", "dry-run") == "drive"
+        mode = self.prefs.get("mode", "dry-run")
+        live_mode = mode in {"drive", "background"}
+        background_mode = mode == "background"
         dry_run = not live_mode
         if live_mode and self._monitor is not None and self._monitor.error and not self._warned_no_stop_key:
             self._warned_no_stop_key = True
             self._announce("Esc twice and touching the mouse cannot stop me on this computer yet. "
                            'To fix it, run: tandem doctor. Until then, say "stop".')
 
-        await self._execute_task_inner(text, live_mode=live_mode, dry_run=dry_run)
+        await self._execute_task_inner(text, live_mode=live_mode, dry_run=dry_run, background_mode=background_mode)
 
-    async def _execute_task_inner(self, text: str, *, live_mode: bool, dry_run: bool) -> None:
+    async def _execute_task_inner(
+        self, text: str, *, live_mode: bool, dry_run: bool, background_mode: bool = False
+    ) -> None:
         # 1. Try instant offline local command first (<15 ms, zero API cost!)
         if self.prefs.get("local_commands", True):
             if await self._point(text):
@@ -949,6 +1030,8 @@ class TandemEngine(QObject):
 
             display = pick_display(cfg.display)
             cap_backend = make_backend("auto", cfg.exclude_bundle_ids)
+            shield_on = bool(self.prefs.get("incognito_shield", cfg.incognito_shield))
+            exclude_apps = tuple(cfg.exclude_bundle_ids)
             capturer = Capturer(
                 cap_backend,
                 display,
@@ -960,10 +1043,12 @@ class TandemEngine(QObject):
                 jpeg_quality=cfg.jpeg_quality,
                 gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
                 display_picker=(lambda: pick_display(0)) if cfg.display == 0 else None,
+                redactor=lambda disp: collect_redactions(disp, incognito_shield=shield_on, exclude_apps=exclude_apps),
             )
             self._capturer = capturer
             capturer.start()
-            self.log_line.emit(f"Watching {display.name or f'display {display.display_id}'} ({display.width_pt:.0f}x{display.height_pt:.0f}) via {cap_backend.name}")
+            mode_label = "Background" if background_mode else ("Drive" if live_mode else "Dry-run")
+            self.log_line.emit(f"Watching {display.name or f'display {display.display_id}'} ({display.width_pt:.0f}x{display.height_pt:.0f}) via {cap_backend.name} [{mode_label}]")
 
             exec_backend = self._get_live_backend() if live_mode else DryRunBackend()
 
@@ -974,7 +1059,9 @@ class TandemEngine(QObject):
                     self.overlay_target.emit(gx, gy, f"[dry] {raw}", "#38bdf8")
                 self.state_changed.emit("Working")
 
-            executor = _OverlayExecutor(exec_backend, clock, self._killswitch, live=live_mode, on_target=on_target)
+            executor = _OverlayExecutor(
+                exec_backend, clock, self._killswitch, live=live_mode, on_target=on_target, background=background_mode
+            )
             gate = SafetyGate(
                 decider,
                 threshold=cfg.risk_threshold,
@@ -1192,7 +1279,9 @@ class TandemEngine(QObject):
         from ..live import LiveAgent, ProviderGrounder, Resolver, make_backend as make_live_rt
 
         cfg = self._make_config()
-        live_mode = self.prefs.get("mode", "dry-run") == "drive"
+        mode = self.prefs.get("mode", "dry-run")
+        live_mode = mode in {"drive", "background"}
+        background_mode = mode == "background"
         clock = SessionClock()
         ring = FrameRing(cfg.ring_size)
         display = pick_display(cfg.display)
@@ -1200,6 +1289,8 @@ class TandemEngine(QObject):
         # When display == 0 (Auto), automatically follow whichever monitor holds
         # the active window (so opening X on DP-3 while the bar is on DP-2 works!).
         picker = (lambda: pick_display(0)) if cfg.display == 0 else None
+        shield_on = bool(self.prefs.get("incognito_shield", cfg.incognito_shield))
+        exclude_apps = tuple(cfg.exclude_bundle_ids)
         capturer = Capturer(
             cap_backend,
             display,
@@ -1209,6 +1300,7 @@ class TandemEngine(QObject):
             max_edge=cfg.max_edge,
             jpeg_quality=cfg.jpeg_quality,
             display_picker=picker,
+            redactor=lambda disp: collect_redactions(disp, incognito_shield=shield_on, exclude_apps=exclude_apps),
         )
         self._capturer = capturer
         capturer.start()
@@ -1229,7 +1321,7 @@ class TandemEngine(QObject):
                 self.cfg = cfg
                 self.ring = ring
                 self.clock = clock
-                self.mode = "drive" if live_mode else "dry-run"
+                self.mode = mode if live_mode else "dry-run"
                 self.state: dict = {}
                 self.current = None
                 self.job: asyncio.Task | None = None  # the delegated task
@@ -1280,7 +1372,9 @@ class TandemEngine(QObject):
                         if not is_live and engine.prefs.get("show_overlay", False):
                             engine.overlay_target.emit(gx, gy, f"[dry] {raw}", "#38bdf8")
 
-                    ex = _OverlayExecutor(exec_backend, clock, engine._killswitch, live=live_mode, on_target=on_target)
+                    ex = _OverlayExecutor(
+                        exec_backend, clock, engine._killswitch, live=live_mode, on_target=on_target, background=background_mode
+                    )
                     decider = get_decider("local", cfg)
                     gate = SafetyGate(
                         decider,

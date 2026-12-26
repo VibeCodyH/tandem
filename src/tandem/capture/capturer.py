@@ -10,6 +10,7 @@ from PIL import Image
 from ..clock import SessionClock
 from ..types import DisplayGeometry, Frame
 from .gate import ChangeGate, encode_jpeg, fit_size
+from .redact import RedactionPlan, apply_redactions
 from .ring import FrameRing
 
 
@@ -31,10 +32,12 @@ class Capturer:
         gate: ChangeGate | None = None,
         on_frame: Callable[[Frame], None] | None = None,
         display_picker: Callable[[], DisplayGeometry] | None = None,
+        redactor: Callable[[DisplayGeometry], RedactionPlan] | None = None,
     ):
         self.backend = backend
         self.display = display
         self.display_picker = display_picker
+        self.redactor = redactor
         self.clock = clock
         self.ring = ring or FrameRing()
         self.fps = fps
@@ -61,6 +64,13 @@ class Capturer:
         t = self.clock.now()
         t0 = time.monotonic()
         img: Image.Image = self.backend.grab(self.display, self.max_edge)
+        plan: RedactionPlan | None = None
+        if self.redactor is not None:
+            try:
+                plan = self.redactor(self.display)
+            except Exception as exc:
+                plan = RedactionPlan(fail_closed_reason=f"redaction failed: {exc}")
+            img = apply_redactions(img, self.display, plan)
         if self.align > 1:
             target = fit_size(img.width, img.height, self.max_edge, align=self.align)
             if target != img.size:
@@ -75,10 +85,25 @@ class Capturer:
             newest = self.ring.newest()
             if newest is not None:
                 newest.meta["verified_t"] = t
+                if plan is not None:
+                    newest.meta["excluded_rects"] = list(plan.excluded_rects)
+                    newest.meta["redaction_fail_closed"] = plan.fail_closed_reason
             return None
         jpeg = encode_jpeg(img, self.jpeg_quality)
         self.stats["encode_ms"] = round((time.monotonic() - t1) * 1000, 1)
         self.stats["kept"] += 1
+        meta = {
+            "grab_ms": self.stats["grab_ms"],
+            "encode_ms": self.stats["encode_ms"],
+            "backend": self.backend.name,
+            "small": changed and not self.gate.big,
+        }
+        if plan is not None:
+            meta["redacted_rects"] = len(plan.rects)
+            meta["password_rects"] = len(plan.password_rects)
+            meta["excluded_rects"] = list(plan.excluded_rects)
+            if plan.fail_closed_reason:
+                meta["redaction_fail_closed"] = plan.fail_closed_reason
         frame = Frame(
             jpeg=jpeg,
             width=img.width,
@@ -87,8 +112,7 @@ class Capturer:
             display=self.display,
             changed=changed,
             diff=round(score, 2),
-            meta={"grab_ms": self.stats["grab_ms"], "encode_ms": self.stats["encode_ms"], "backend": self.backend.name,
-                  "small": changed and not self.gate.big},
+            meta=meta,
         )
         self.ring.push(frame)
         if self.on_frame:

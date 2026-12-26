@@ -153,6 +153,7 @@ def app(monkeypatch):
     monkeypatch.setattr(mod, "Listener", lambda *a, **kw: real(*a, mic=mic, **kw))
     monkeypatch.setattr(mod.TandemEngine, "_start_monitor", lambda self: None)
     monkeypatch.setattr(mod, "active_window_info", lambda: None)
+    monkeypatch.setattr(mod, "system_audio_playing", lambda: False)
     drawn = []
     monkeypatch.setattr(mod.Marks, "show", lambda self, style, marks: drawn.append((style, marks)))
     e = mod.TandemEngine({**default_ui_prefs(), "stt": "parakeet:local", "mode": "dry-run", "speak_replies": False})
