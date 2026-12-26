@@ -299,7 +299,8 @@ def still_there(target: Any, win: WindowInfo) -> Any:
         if clipped is None:
             return None
         x, y, w, h = clipped
-        now = Target(target.role, target.name, x, y, w, h, elem, target.read_only)
+        ticked = _ticked(elem, target.role) if target.ticked is not None else None
+        now = Target(target.role, target.name, x, y, w, h, elem, target.read_only, ticked=ticked)
         return now if _on_screen([now]) else None
     except Exception:
         return None

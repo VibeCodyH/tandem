@@ -191,3 +191,44 @@ def sanitize_untrusted(text: str) -> str:
     if has_prompt_injection(redacted):
         return "[redacted: suspected prompt injection]"
     return redacted
+
+
+class DocumentTaintGuard:
+    """Sticky per-document prompt-injection tracker across turns (Versailles pattern).
+
+    Scans full AX trees (up to `max_nodes` static/offscreen text items) once per
+    `(pid, window_title)` and keeps that document tainted across turns even if
+    the offending text scrolls out of view or past the 120-control cap.
+    """
+
+    def __init__(self, *, max_docs: int = 64) -> None:
+        self._max_docs = max(8, int(max_docs))
+        self._scanned: dict[tuple[int, str], bool] = {}
+
+    @staticmethod
+    def doc_key(pid: int, title: str | None) -> tuple[int, str]:
+        return (int(pid or 0), normalize_for_guard(title or "")[:160].lower())
+
+    def seen(self, key: tuple[int, str]) -> bool:
+        return key in self._scanned
+
+    def is_tainted(self, key: tuple[int, str]) -> bool:
+        return bool(self._scanned.get(key, False))
+
+    def mark_tainted(self, key: tuple[int, str]) -> None:
+        if len(self._scanned) >= self._max_docs and key not in self._scanned:
+            self._scanned.pop(next(iter(self._scanned)))
+        self._scanned[key] = True
+
+    def scan_texts(self, key: tuple[int, str], texts) -> bool:
+        """Scan `texts` for prompt injection; mark `key` sticky-tainted if any match."""
+        tainted = self._scanned.get(key, False)
+        if not tainted:
+            for item in texts:
+                if item and has_prompt_injection(str(item)):
+                    tainted = True
+                    break
+        if len(self._scanned) >= self._max_docs and key not in self._scanned:
+            self._scanned.pop(next(iter(self._scanned)))
+        self._scanned[key] = tainted
+        return tainted

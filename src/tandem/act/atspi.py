@@ -433,5 +433,6 @@ def still_there(target: Target, win: WindowInfo) -> Target | None:
     x1, y1 = min(ox + (e.x + e.width) * scale, win.x + win.w), min(oy + (e.y + e.height) * scale, win.y + win.h)
     if x1 - x0 < 4 or y1 - y0 < 4:
         return None
-    now = Target(target.role, target.name, x0, y0, x1 - x0, y1 - y0, node, target.read_only)
+    ticked = bool(states.contains(A.StateType.CHECKED)) if target.ticked is not None else None
+    now = Target(target.role, target.name, x0, y0, x1 - x0, y1 - y0, node, target.read_only, ticked=ticked)
     return now if _on_screen([now]) else None

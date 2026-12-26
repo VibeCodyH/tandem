@@ -5,7 +5,7 @@ import io
 import math
 import re
 
-from PIL import Image, ImageChops, ImageStat
+from PIL import Image, ImageChops, ImageDraw, ImageStat
 
 THUMB = (96, 60)
 
@@ -86,19 +86,95 @@ MIN_PIXELS = 12  # fewer is noise
 CARET_W = 4  # a blinking text cursor is a line this thin at most
 
 
-def changed_box(a: Image.Image | None, b: Image.Image) -> tuple[int, int, int, int] | None:
+def changed_box(
+    a: Image.Image | None,
+    b: Image.Image,
+    *,
+    ignore_boxes: list[tuple[int, int, int, int]] | None = None,
+) -> tuple[int, int, int, int] | None:
     """Where two gray pictures differ, or None if nothing worth noticing does.
 
     A thumbnail cannot show a ticked checkbox or a typed word, and an agent that
-    does not see those believes its click missed.
+    does not see those believes its click missed. Optional `ignore_boxes` masks
+    out lively chrome (e.g. a ticking OS status-bar clock) before diffing.
     """
     if a is None or a.size != b.size:
         return (0, 0, *b.size)
     ink = ImageChops.difference(a, b).point(lambda v: 255 if v > INK else 0)
+    if ignore_boxes:
+        draw = ImageDraw.Draw(ink)
+        for box_i in ignore_boxes:
+            draw.rectangle(box_i, fill=0)
     box = ink.getbbox()
     if box is None or box[2] - box[0] <= CARET_W or ink.histogram()[255] < MIN_PIXELS:
         return None
     return box
+
+
+def verify_scroll_direction(before: Image.Image, after: Image.Image, direction: str) -> str:
+    """Verify whether a scroll moved content in `direction` (`down` | `up` | `left` | `right`).
+
+    Returns:
+      - "at_edge": interior region barely changed (likely reached top/bottom/side edge)
+      - "moved": shifted interior pixels match the expected scroll direction (or new content loaded)
+      - "opposite": shifted interior pixels match the opposite direction
+    """
+    if before.size != after.size:
+        return "moved"
+    w, h = before.size
+    if w < 80 or h < 80:
+        return "moved"
+    bg = before.convert("L")
+    ag = after.convert("L")
+    # Inspect the central 60% interior to avoid fixed titlebars, sidebars, and scrollbars.
+    mx, my = int(w * 0.2), int(h * 0.2)
+    b_in = bg.crop((mx, my, w - mx, h - my))
+    a_in = ag.crop((mx, my, w - mx, h - my))
+    iw, ih = b_in.size
+    diff0 = float(ImageStat.Stat(ImageChops.difference(b_in, a_in)).mean[0])
+    if diff0 < 1.0:
+        return "at_edge"
+
+    d = (direction or "down").lower()
+    vertical = d in {"down", "up"}
+    limit = (ih if vertical else iw) // 2
+    shifts = [s for s in (16, 32, 48, 72, 104) if s < limit]
+    if not shifts:
+        return "moved"
+
+    def _shift_diff(dy: int, dx: int) -> float:
+        # Compare before(x + dx, y + dy) with after(x, y).
+        # Positive dy means content moved UP (scrolling down).
+        if dy >= 0:
+            b_y0, b_y1, a_y0, a_y1 = dy, ih, 0, ih - dy
+        else:
+            b_y0, b_y1, a_y0, a_y1 = 0, ih + dy, -dy, ih
+        if dx >= 0:
+            b_x0, b_x1, a_x0, a_x1 = dx, iw, 0, iw - dx
+        else:
+            b_x0, b_x1, a_x0, a_x1 = 0, iw + dx, -dx, iw
+        if b_x1 - b_x0 < 16 or b_y1 - b_y0 < 16:
+            return 255.0
+        bc = b_in.crop((b_x0, b_y0, b_x1, b_y1))
+        ac = a_in.crop((a_x0, a_y0, a_x1, a_y1))
+        return float(ImageStat.Stat(ImageChops.difference(bc, ac)).mean[0])
+
+    if d == "down":
+        exp = min(_shift_diff(s, 0) for s in shifts)
+        opp = min(_shift_diff(-s, 0) for s in shifts)
+    elif d == "up":
+        exp = min(_shift_diff(-s, 0) for s in shifts)
+        opp = min(_shift_diff(s, 0) for s in shifts)
+    elif d == "right":
+        exp = min(_shift_diff(0, s) for s in shifts)
+        opp = min(_shift_diff(0, -s) for s in shifts)
+    else:
+        exp = min(_shift_diff(0, -s) for s in shifts)
+        opp = min(_shift_diff(0, s) for s in shifts)
+
+    if opp < 0.65 * diff0 and opp + 0.8 < exp:
+        return "opposite"
+    return "moved"
 
 
 class ChangeGate:
@@ -108,9 +184,16 @@ class ChangeGate:
     `box` is where it changed. `big` says the whole picture looks different
     (a page, a dialog), not just one control."""
 
-    def __init__(self, threshold: float = 1.5, heartbeat_s: float = 2.0):
+    def __init__(
+        self,
+        threshold: float = 1.5,
+        heartbeat_s: float = 2.0,
+        *,
+        ignore_boxes: list[tuple[int, int, int, int]] | None = None,
+    ):
         self.threshold = threshold
         self.heartbeat_s = heartbeat_s
+        self.ignore_boxes = list(ignore_boxes) if ignore_boxes else None
         self.reset()
 
     def reset(self) -> None:
@@ -122,9 +205,18 @@ class ChangeGate:
     def check(self, img: Image.Image, t: float) -> tuple[bool, bool, float]:
         """Return (keep, changed, score)."""
         gray = img.convert("L")
-        score = diff_score(thumbnail(self.last) if self.last is not None else None, thumbnail(gray))
+        if self.last is None or self.last.size != gray.size:
+            score = diff_score(thumbnail(self.last) if self.last is not None else None, thumbnail(gray))
+        elif self.ignore_boxes:
+            diff = ImageChops.difference(self.last, gray)
+            draw = ImageDraw.Draw(diff)
+            for box_i in self.ignore_boxes:
+                draw.rectangle(box_i, fill=0)
+            score = float(ImageStat.Stat(diff.resize(THUMB, Image.Resampling.BILINEAR)).mean[0])
+        else:
+            score = diff_score(thumbnail(self.last), thumbnail(gray))
         self.big = score >= self.threshold
-        self.box = changed_box(self.last, gray)
+        self.box = changed_box(self.last, gray, ignore_boxes=self.ignore_boxes)
         changed = self.big or self.box is not None
         heartbeat = self.last_kept_t is None or (t - self.last_kept_t) >= self.heartbeat_s
         keep = changed or heartbeat

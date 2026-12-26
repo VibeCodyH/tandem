@@ -19,6 +19,7 @@ from typing import Callable
 
 from .act.atspi import Reading, Target, read_window, still_there
 from .act.events import OSEvent
+from .brain.route import classify_intent_mode
 from .capture.displays import WindowInfo, active_window_info, pick_display
 from .handsfree import clean, digits, parse_number
 
@@ -53,6 +54,7 @@ class Plan:
     about: str = ""  # what the click lands on, for the risk check
     ok: bool = True
     target: Target | None = None  # known when the click came from a number or a name
+    highlight: Rect | None = None  # Show-Me guidance highlight (never clicks)
 
     def events(self) -> list[OSEvent]:
         if self.clicks:
@@ -135,8 +137,10 @@ class Pointing:
     read: Callable[[], Reading] = read_window
     refind: Callable[[Target, WindowInfo], Target | None] = still_there
     window: Callable[[], WindowInfo | None] = active_window_info
+    ocr_read: Callable[[], list[Target]] | None = None
     keep: bool = False  # number the window again after every click
     numbers: list[Target] = field(default_factory=list)
+    _numbers_pid: int | None = None
     grid: list[Rect] = field(default_factory=list)  # zoom history, newest last
     marked: tuple[float, float] | None = None
 
@@ -152,6 +156,11 @@ class Pointing:
     def number(self, targets: list[Target]) -> None:
         self.grid = []
         self.numbers = targets
+        if any(t.role == "ocr" for t in targets):
+            win = self.window()
+            self._numbers_pid = win.pid if win is not None else None
+        else:
+            self._numbers_pid = None
         self.show("numbers", [(i, (t.x, t.y, t.w, t.h)) for i, t in enumerate(targets, 1)])
 
     def refresh(self) -> None:
@@ -196,15 +205,56 @@ class Pointing:
         m = CLICK.match(said)
         if m and not (m["how"] is None and said.startswith("press ")):
             return self._by_name(m["what"], m["how"])
+        route = classify_intent_mode(text)
+        if route.mode == "show" and route.target:
+            return self._show_me(route.target)
         return None
 
-    def _numbers(self) -> Plan:
+    def _read_with_ocr_fallback(self) -> Reading:
         r = self.read()
+        if not r.targets and self.ocr_read is not None:
+            try:
+                ocr_targets = self.ocr_read() or []
+            except Exception:
+                ocr_targets = []
+            if ocr_targets:
+                return Reading(ocr_targets, r.window, "")
+        return r
+
+    def _numbers(self) -> Plan:
+        r = self._read_with_ocr_fallback()
         if not r.targets:
             self.hide()
             return Plan(r.problem, say=f'{r.problem or "I found nothing to click"}. Say "show grid" instead.', ok=False)
         self.number(r.targets)
         return Plan(f"{len(r.targets)} numbers")
+
+    def _show_me(self, what: str) -> Plan | None:
+        """Guide / Show-Me mode: highlight matching control(s) without ever clicking."""
+        r = self._read_with_ocr_fallback()
+        found = match_name(r.targets, what)
+        if not found and r.targets and self.ocr_read is not None:
+            try:
+                ocr_targets = self.ocr_read() or []
+            except Exception:
+                ocr_targets = []
+            found = match_name(ocr_targets, what)
+        if not found:
+            return None
+        self.number(found)
+        if len(found) == 1:
+            t = found[0]
+            return Plan(
+                f"showing {t.name or what}",
+                say=f'{t.name or what} is highlighted as number 1. Say "1" to click it or "hide" to clear.',
+                target=t,
+                highlight=(t.x, t.y, t.w, t.h),
+            )
+        return Plan(
+            f"showing {len(found)} matches for {what}",
+            say=f'Highlighted {len(found)} matches for {what}. Say a number to click one or "hide" to clear.',
+            highlight=(found[0].x, found[0].y, found[0].w, found[0].h),
+        )
 
     def _in_grid(self, said: str) -> Plan | None:
         here = self.grid[-1]
@@ -279,9 +329,13 @@ class Pointing:
             return Plan(f"no number {n}", say=f"There is no number {n}.", ok=False)
         t = self.numbers[n - 1]
         win = self.window()
-        now = self.refind(t, win) if win is not None else None
-        if now is not None:
-            return now
+        if t.role == "ocr":
+            if win is not None and (self._numbers_pid is None or win.pid == self._numbers_pid):
+                return t
+        else:
+            now = self.refind(t, win) if win is not None else None
+            if now is not None:
+                return now
         self.refresh()
         return Plan("the screen changed", say="The screen changed. Here are new numbers.", ok=False)
 
@@ -295,6 +349,8 @@ class Pointing:
     def again(self, plan: Plan) -> Plan:
         """`plan` for the screen as it is now."""
         if plan.target is None or plan.clicks is None:
+            return plan
+        if plan.target.role == "ocr":
             return plan
         win = self.window()
         now = self.refind(plan.target, win) if win is not None else None
@@ -312,8 +368,14 @@ class Pointing:
         return replace(self._click_at(t.center, how, t.name or f"number {label}", t.name), target=t)
 
     def _by_name(self, what: str, how: str | None) -> Plan | None:
-        r = self.read()
+        r = self._read_with_ocr_fallback()
         found = match_name(r.targets, what)
+        if not found and r.targets and self.ocr_read is not None:
+            try:
+                ocr_targets = self.ocr_read() or []
+            except Exception:
+                ocr_targets = []
+            found = match_name(ocr_targets, what)
         if len(found) == 1:
             return self._click_target(found[0], how, what)
         if found:
