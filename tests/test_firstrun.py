@@ -2,13 +2,14 @@
 
 import asyncio
 import json
+import sys
 from contextlib import asynccontextmanager
 from io import BytesIO
 from tempfile import TemporaryDirectory
 
 from PIL import Image
-from websockets.asyncio.client import unix_connect
-from websockets.asyncio.server import unix_serve
+from websockets.asyncio.client import connect, unix_connect
+from websockets.asyncio.server import serve, unix_serve
 
 import pytest
 
@@ -97,37 +98,49 @@ async def _send(ws, kind, **data):
     await ws.send(json.dumps(dict(type=kind, data=data)))
 
 
+@asynccontextmanager
+async def _connect_hub(hub):
+    if sys.platform == "win32":
+        async with serve(hub.websocket, "127.0.0.1", 0) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            async with connect(f"ws://127.0.0.1:{port}/v1/session", proxy=None) as ws:
+                yield ws
+        return
+    with TemporaryDirectory(dir="/tmp") as tmp:
+        async with (
+            unix_serve(hub.websocket, tmp + "/ws"),
+            unix_connect(tmp + "/ws", uri="ws://localhost/v1/session") as ws,
+        ):
+            yield ws
+
+
 def test_demo_runs_end_to_end_in_dry_run():
     """What the app's "Try a dry run" button does, with no key and no network."""
 
     async def run():
         hub = Hub(Config(provider="fake:demo", decider="local"))
-        with TemporaryDirectory(dir="/tmp") as tmp:
-            async with (
-                unix_serve(hub.websocket, tmp + "/ws"),
-                unix_connect(tmp + "/ws", uri="ws://localhost/v1/session") as ws,
-            ):
-                await _send(ws, "session.create", mode="dry-run", modes=["dry-run"])
-                await ws.send(_frame())
-                await _send(ws, "input.text.append", text="show me a dry run")
-                lines, said = [], []
-                async with asyncio.timeout(10):
-                    while True:
-                        ev = json.loads(await ws.recv())
-                        d = ev["data"]
-                        if ev["type"] == "computer.commands":
-                            for c in d["cmds"]:
-                                lines.append(c["line"])
-                                await _send(ws, "computer.command.results",
-                                            results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
-                        elif ev["type"] == "say":
-                            said.append(d["text"])
-                        elif ev["type"] == "error":
-                            raise AssertionError(d)
-                        elif ev["type"] == "task.updated" and d["state"] in ("done", "stopped"):
-                            assert d["state"] == "done", d
-                            break
-                return lines, said
+        async with _connect_hub(hub) as ws:
+            await _send(ws, "session.create", mode="dry-run", modes=["dry-run"])
+            await ws.send(_frame())
+            await _send(ws, "input.text.append", text="show me a dry run")
+            lines, said = [], []
+            async with asyncio.timeout(10):
+                while True:
+                    ev = json.loads(await ws.recv())
+                    d = ev["data"]
+                    if ev["type"] == "computer.commands":
+                        for c in d["cmds"]:
+                            lines.append(c["line"])
+                            await _send(ws, "computer.command.results",
+                                        results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
+                    elif ev["type"] == "say":
+                        said.append(d["text"])
+                    elif ev["type"] == "error":
+                        raise AssertionError(d)
+                    elif ev["type"] == "task.updated" and d["state"] in ("done", "stopped"):
+                        assert d["state"] == "done", d
+                        break
+            return lines, said
 
     lines, said = asyncio.run(run())
     assert any(line.startswith("click") for line in lines)
@@ -137,18 +150,14 @@ def test_demo_runs_end_to_end_in_dry_run():
 @asynccontextmanager
 async def _session(cfg, mode):
     hub = Hub(cfg)
-    with TemporaryDirectory(dir="/tmp") as tmp:
-        async with (
-            unix_serve(hub.websocket, tmp + "/ws"),
-            unix_connect(tmp + "/ws", uri="ws://localhost/v1/session") as ws,
-        ):
-            await _send(ws, "session.create", mode=mode, modes=["dry-run", "background", "drive"],
-                        drive_consent=True)
-            await ws.send(_frame())
-            async with asyncio.timeout(5):
-                while not hub.sessions:
-                    await asyncio.sleep(0.01)
-            yield ws, next(iter(hub.sessions))
+    async with _connect_hub(hub) as ws:
+        await _send(ws, "session.create", mode=mode, modes=["dry-run", "background", "drive"],
+                    drive_consent=True)
+        await ws.send(_frame())
+        async with asyncio.timeout(5):
+            while not hub.sessions:
+                await asyncio.sleep(0.01)
+        yield ws, next(iter(hub.sessions))
 
 
 @pytest.mark.parametrize("mode", ["background", "drive"])

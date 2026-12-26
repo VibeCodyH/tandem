@@ -98,7 +98,7 @@ provider = "openai-compatible:tandem-holo31-4b-r2-q4km"
 openai-compatible = "http://127.0.0.1:8000/v1"
 ```
 
-On Linux and macOS the model gets a screenshot and a numbered list of the buttons, links and fields in the window you are using. It answers with *click #7*, and Tandem looks up number 7 again right before clicking. If that button moved, the click follows it. If it is gone, nothing is clicked and nothing after it is typed. The list holds names, which boxes are ticked and which field has the keyboard, never what is written in a field, and it is not sent for password managers or private browser windows. A task gets 30 looks at the screen or 10 minutes, and Tandem tells you when it is stuck.
+On Linux, macOS, and Windows the model gets a screenshot and a numbered list of the buttons, links and fields in the window you are using. It answers with *click #7*, and Tandem looks up number 7 again right before clicking. If that button moved, the click follows it. If it is gone, nothing is clicked and nothing after it is typed. The list holds names, which boxes are ticked and which field has the keyboard, never what is written in a field, and it is not sent for password managers or private browser windows. A task gets 30 looks at the screen or 10 minutes, and Tandem tells you when it is stuck.
 
 Tandem looks at the monitor you are working on and switches when you do. You can also give it all monitors at once in Settings, but the picture is less sharp.
 
@@ -106,9 +106,18 @@ Tandem looks at the monitor you are working on and switches when you do. You can
 
 ## Install
 
+**Linux & macOS:**
+
 ```bash
 git clone https://github.com/VibeCodyH/tandem && cd tandem
 ./install.sh
+```
+
+**Windows (PowerShell):**
+
+```powershell
+git clone https://github.com/VibeCodyH/tandem; cd tandem
+.\install.ps1
 ```
 
 The installer shows the system packages it needs, asks before installing them, and offers the offline speech download. `./install.sh --yes` skips the questions. It knows the package names for Fedora, Ubuntu, Debian and Arch, and lists them on anything else. You need Python 3.11 or newer.
@@ -125,7 +134,7 @@ If something is missing, `tandem doctor` prints the command that fixes it. To us
 **Where it works:**
 - **Linux:** Hyprland, Sway, and any desktop in an X11 session (GNOME and KDE on Wayland do not let Tandem find or control windows yet). GTK 3, GTK 4, Qt, and Chromium apps get numbered controls.
 - **macOS (Apple Silicon & Intel, macOS 14+):** ScreenCaptureKit capture, Quartz CGEvent input + double-`Esc`/stop-on-touch tap, and `AXUIElement` numbered controls across native apps, Safari, Chrome, and Electron (`tandem doctor` checks Screen Recording, Accessibility, and Input Monitoring and prints exact System Settings links).
-- **Windows:** Coming next.
+- **Windows (Windows 10/11):** DPI-aware `mss` capture, Win32 `SendInput` + low-level double-`Esc`/stop-on-touch hooks, Windows **UI Automation** numbered controls across Win32, UWP, WinUI 3, Electron, Chrome, and Edge, plus Startup folder autostart (`tandem autostart on`).
 
 Apps that do not describe their controls still work with the grid.
 

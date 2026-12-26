@@ -112,7 +112,7 @@ async def mic_chunks(
     Python dependencies; falls back to `sounddevice`.
     """
     chunk_bytes = rate * chunk_ms // 1000 * 2
-    if sys.platform != "darwin":
+    if sys.platform == "linux":
         cmd = _linux_mic_cmd(rate, device=device)
         if cmd is not None:
             proc = await asyncio.create_subprocess_exec(

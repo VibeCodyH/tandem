@@ -63,6 +63,7 @@ class UserInputMonitor:
         self.error: str | None = None
         self.travel = PointerTravel()
         self._loop = None
+        self._win_tid: int | None = None
         self._stop_r: int | None = None
         self._stop_w: int | None = None
         self._stopped = threading.Event()
@@ -246,9 +247,122 @@ class UserInputMonitor:
         self._ready.set()
         Q.CFRunLoopRun()
 
+    # ---------------------------------------------------------------- Windows
+    def _run_win32(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        WH_KEYBOARD_LL = 13
+        WH_MOUSE_LL = 14
+        WM_KEYDOWN = 0x0100
+        WM_SYSKEYDOWN = 0x0104
+        WM_MOUSEMOVE = 0x0200
+        WM_LBUTTONDOWN = 0x0201
+        WM_RBUTTONDOWN = 0x0204
+        WM_MBUTTONDOWN = 0x0207
+        WM_MOUSEWHEEL = 0x020A
+        WM_MOUSEHWHEEL = 0x020E
+        VK_ESCAPE = 0x1B
+
+        _ULONG_PTR = ctypes.c_size_t
+        _LRESULT = ctypes.c_ssize_t
+
+        class _KBDLLHOOKSTRUCT(ctypes.Structure):
+            _fields_ = [
+                ("vkCode", wintypes.DWORD),
+                ("scanCode", wintypes.DWORD),
+                ("flags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", _ULONG_PTR),
+            ]
+
+        class _MSLLHOOKSTRUCT(ctypes.Structure):
+            _fields_ = [
+                ("pt", wintypes.POINT),
+                ("mouseData", wintypes.DWORD),
+                ("flags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", _ULONG_PTR),
+            ]
+
+        HOOKPROC = ctypes.WINFUNCTYPE(_LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+        try:
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            u32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
+            u32.SetWindowsHookExW.restype = wintypes.HHOOK
+            u32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+            u32.CallNextHookEx.restype = _LRESULT
+            u32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+            u32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+            u32.GetMessageW.restype = wintypes.BOOL
+            k32.GetCurrentThreadId.restype = wintypes.DWORD
+        except Exception as exc:
+            self.error = f"Win32 input hook unavailable: {exc}"
+            self._ready.set()
+            return
+
+        def kbd_cb(nCode, wParam, lParam):
+            if nCode >= 0 and wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                info = ctypes.cast(lParam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
+                tagged = int(info.dwExtraInfo) == OUR_TAG
+                code = ESC_KEYCODE if int(info.vkCode) == VK_ESCAPE else int(info.vkCode)
+                try:
+                    self.handle("key_down", code, tagged)
+                except Exception:
+                    pass
+            return u32.CallNextHookEx(None, nCode, wParam, lParam)
+
+        def mouse_cb(nCode, wParam, lParam):
+            if nCode >= 0:
+                info = ctypes.cast(lParam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
+                tagged = int(info.dwExtraInfo) == OUR_TAG
+                if wParam == WM_MOUSEMOVE:
+                    kind = "mouse_move"
+                elif wParam in (WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN):
+                    kind = "mouse_down"
+                elif wParam in (WM_MOUSEWHEEL, WM_MOUSEHWHEEL):
+                    kind = "scroll"
+                else:
+                    kind = ""
+                if kind:
+                    try:
+                        self.handle(kind, None, tagged)
+                    except Exception:
+                        pass
+            return u32.CallNextHookEx(None, nCode, wParam, lParam)
+
+        # Keep ctypes callback objects alive for the lifetime of the hooks.
+        self._win_kbd_proc = HOOKPROC(kbd_cb)
+        self._win_mouse_proc = HOOKPROC(mouse_cb)
+        kh = u32.SetWindowsHookExW(WH_KEYBOARD_LL, self._win_kbd_proc, None, 0)
+        mh = u32.SetWindowsHookExW(WH_MOUSE_LL, self._win_mouse_proc, None, 0)
+        if not kh or not mh:
+            if kh:
+                u32.UnhookWindowsHookEx(kh)
+            if mh:
+                u32.UnhookWindowsHookEx(mh)
+            self.error = "could not install Windows low-level input hooks"
+            self._ready.set()
+            return
+
+        self._win_tid = int(k32.GetCurrentThreadId())
+        self._ready.set()
+        msg = wintypes.MSG()
+        try:
+            while not self._stopped.is_set() and u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                pass
+        finally:
+            u32.UnhookWindowsHookEx(kh)
+            u32.UnhookWindowsHookEx(mh)
+            self._win_tid = None
+
     def _run(self) -> None:
         if sys.platform == "darwin":
             self._run_darwin()
+        elif sys.platform == "win32":
+            self._run_win32()
         else:
             self._run_linux()
 
@@ -266,6 +380,14 @@ class UserInputMonitor:
                 os.write(self._stop_w, b"x")
             except OSError:
                 pass
+        if self._win_tid is not None:
+            try:
+                import ctypes
+
+                ctypes.WinDLL("user32").PostThreadMessageW(self._win_tid, 0x0012, 0, 0)  # WM_QUIT
+            except Exception:
+                pass
+            self._win_tid = None
         if self._loop is not None:
             import Quartz as Q
 

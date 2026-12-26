@@ -155,7 +155,36 @@ def _perm_checks_linux() -> list[tuple[str, str, str]]:
     return rows
 
 
+def _perm_checks_win32() -> list[tuple[str, str, str]]:
+    rows = []
+    try:
+        from .capture.displays import list_displays
+
+        ds = list_displays()
+        rows.append(("Screen capture", f"ok ({len(ds)} display{'s' if len(ds) != 1 else ''}, mss)" if ds else "MISSING", "capture"))
+    except Exception as exc:
+        rows.append(("Screen capture", f"ERROR {exc}", "capture"))
+    rows.append(("Post events", "ok (Win32 SendInput)", "--live injection"))
+    rows.append(("Input Monitoring", "ok (Win32 low-level hooks)", "user-input interrupt, Esc x2"))
+    from .act.ax import is_trusted
+
+    rows.append(("Accessibility", "ok (UI Automation)" if is_trusted() else "optional", "click by name and number (pip install comtypes)"))
+    try:
+        import sounddevice  # noqa: F401
+
+        rows.append(("Microphone", "ok (sounddevice)", "--voice"))
+    except Exception:
+        rows.append(("Microphone", "MISSING", "pip install 'tandem[voice]'"))
+    from .audio.stt import ParakeetLocalTranscription
+
+    rows.append(("Offline speech", "ok" if ParakeetLocalTranscription.is_available() else "optional",
+                 "no key or network needed to listen: tandem voice-setup"))
+    return rows
+
+
 def _perm_checks() -> list[tuple[str, str, str]]:
+    if sys.platform == "win32":
+        return _perm_checks_win32()
     if sys.platform != "darwin":
         return _perm_checks_linux()
     rows = []
@@ -682,7 +711,7 @@ def cmd_bench(args) -> int:
 
 # ------------------------------------------------------------------------ main
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="tandem", description="Voice-and-screen computer-use agent for Linux and macOS")
+    p = argparse.ArgumentParser(prog="tandem", description="Voice-and-screen computer-use agent for Linux, macOS, and Windows")
     p.add_argument("--version", action="version", version=f"tandem {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -884,7 +913,11 @@ def cmd_summon(args) -> int:
     # App not running yet: launch it detached in floating + talking mode!
     exe = shutil.which("tandem") or sys.argv[0]
     flag = "--live" if use_live else "--voice"
-    subprocess.Popen([exe, "app", flag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    if sys.platform == "win32":
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        subprocess.Popen([exe, "app", flag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+    else:
+        subprocess.Popen([exe, "app", flag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     return 0
 
 

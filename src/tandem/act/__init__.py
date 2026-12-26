@@ -11,6 +11,10 @@ def make_live_backend():
         from .quartz import QuartzBackend
 
         return QuartzBackend()
+    if sys.platform == "win32":
+        from .win32 import Win32Backend
+
+        return Win32Backend()
     from .linux import LinuxBackend
 
     return LinuxBackend()

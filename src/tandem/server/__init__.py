@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import struct
+import sys
 from pathlib import Path
 
 from websockets.asyncio.server import serve as listen
@@ -17,7 +18,7 @@ def socket_path(port):
     directory = Path.home() / ".tandem"
     directory.mkdir(mode=0o700, exist_ok=True)
     info = directory.stat()
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+    if sys.platform != "win32" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
         raise PermissionError("~/.tandem must be private (0700)")
     return directory / f"control-{port}.sock"
 

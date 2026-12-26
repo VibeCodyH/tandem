@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tandem"
 version = "0.2.0"
-description = "Open-source, model-agnostic voice-and-screen computer-use agent for Linux (Wayland/Hyprland & X11) and macOS"
+description = "Open-source, model-agnostic voice-and-screen computer-use agent for Linux, macOS, and Windows"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -13,6 +13,7 @@ authors = [{ name = "Tandem contributors" }]
 classifiers = [
   "Operating System :: POSIX :: Linux",
   "Operating System :: MacOS :: MacOS X",
+  "Operating System :: Microsoft :: Windows",
   "Programming Language :: Python :: 3",
   "License :: OSI Approved :: MIT License",
 ]
@@ -25,6 +26,7 @@ dependencies = [
   "pillow>=10.0.0",
   "mss>=9.0.0",
   "evdev>=1.7.0; sys_platform == 'linux'",
+  "comtypes>=1.4.0; sys_platform == 'win32'",
   "pyobjc-core>=11.0; sys_platform == 'darwin'",
   "pyobjc-framework-Cocoa>=11.0; sys_platform == 'darwin'",
   "pyobjc-framework-Quartz>=11.0; sys_platform == 'darwin'",

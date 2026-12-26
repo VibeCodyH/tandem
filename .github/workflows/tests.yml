@@ -24,6 +24,8 @@ jobs:
             python: "3.13"
           - os: macos-15
             python: "3.12"
+          - os: windows-latest
+            python: "3.12"
     runs-on: ${{ matrix.os }}
     steps:
       # Pinned: actions/checkout v6, actions/setup-python v6.

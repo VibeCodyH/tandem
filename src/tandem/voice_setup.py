@@ -137,6 +137,9 @@ def install(say: Say = print) -> None:
 def autostart_file() -> Path:
     if sys.platform == "darwin":
         return Path.home() / "Library" / "LaunchAgents" / "com.tandem.handsfree.plist"
+    if sys.platform == "win32":
+        appdata = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+        return appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "Tandem.cmd"
     config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     return config / "autostart" / "tandem.desktop"
 
@@ -162,6 +165,10 @@ def set_autostart(on: bool, say: Say = print) -> None:
             "KeepAlive": False,
         }
         path.write_bytes(plistlib.dumps(plist))
+        say(f'Tandem will start asleep at login. Say "wake up" to use it.\nWrote {path}')
+        return
+    if sys.platform == "win32":
+        path.write_text(f'@echo off\r\nstart "" /b "{exe}" app --tray --asleep\r\n', encoding="utf-8")
         say(f'Tandem will start asleep at login. Say "wake up" to use it.\nWrote {path}')
         return
     command = f'"{exe}" app --tray --asleep'
