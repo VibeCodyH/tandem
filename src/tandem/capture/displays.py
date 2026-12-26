@@ -35,6 +35,19 @@ def _run_text(cmd: list[str], timeout: float = 2.0) -> str | None:
 
 
 # ----------------------------------------------------------------------- macOS
+_last_darwin_window: tuple[int, str, tuple[float, float, float, float]] | None = None
+_last_win32_hwnd: int = 0
+AX_MESSAGING_TIMEOUT_S = 0.2
+
+
+def _set_ax_timeout(AS, elem, timeout_s: float = AX_MESSAGING_TIMEOUT_S) -> None:
+    if elem is not None and hasattr(AS, "AXUIElementSetMessagingTimeout"):
+        try:
+            AS.AXUIElementSetMessagingTimeout(elem, float(timeout_s))
+        except Exception:
+            pass
+
+
 def _list_displays_darwin() -> list[DisplayGeometry]:
     import Quartz as Q  # noqa: N813
 
@@ -89,10 +102,12 @@ def _active_window_darwin() -> WindowInfo | None:
         return None
 
     # 1. Try AXFocusedWindow / AXMainWindow (accurate title + bounds).
+    global _last_darwin_window
     try:
         import ApplicationServices as AS
 
         app_elem = AS.AXUIElementCreateApplication(pid)
+        _set_ax_timeout(AS, app_elem)
         for key in ("AXFocusedWindow", "AXMainWindow"):
             err, w = AS.AXUIElementCopyAttributeValue(app_elem, key, None)
             if err != 0 or w is None:
@@ -104,9 +119,11 @@ def _active_window_darwin() -> WindowInfo | None:
                 ok_p, p = AS.AXValueGetValue(pos, AS.kAXValueCGPointType, None)
                 ok_s, s = AS.AXValueGetValue(size, AS.kAXValueCGSizeType, None)
                 if ok_p and ok_s and s.width > 0 and s.height > 0:
+                    t = str(title or app_name).strip()
+                    _last_darwin_window = (pid, t, (float(p.x), float(p.y), float(s.width), float(s.height)))
                     return WindowInfo(
                         pid=pid,
-                        title=str(title or app_name).strip(),
+                        title=t,
                         app=app_name,
                         x=float(p.x),
                         y=float(p.y),
@@ -129,12 +146,14 @@ def _active_window_darwin() -> WindowInfo | None:
             if w <= 0 or h <= 0:
                 continue
             title = str(info.get("kCGWindowName") or app_name).strip()
+            x, y = float(b.get("X", 0)), float(b.get("Y", 0))
+            _last_darwin_window = (pid, title, (x, y, w, h))
             return WindowInfo(
                 pid=pid,
                 title=title,
                 app=app_name,
-                x=float(b.get("X", 0)),
-                y=float(b.get("Y", 0)),
+                x=x,
+                y=y,
                 w=w,
                 h=h,
             )
@@ -268,6 +287,16 @@ def _active_window_win32() -> WindowInfo | None:
 
     ensure_win32_dpi_awareness()
     u32 = ctypes.WinDLL("user32", use_last_error=True)
+    u32.GetForegroundWindow.argtypes = []
+    u32.GetForegroundWindow.restype = wintypes.HWND
+    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    u32.GetWindowTextLengthW.restype = ctypes.c_int
+    u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u32.GetWindowTextW.restype = ctypes.c_int
+    u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    u32.GetWindowRect.restype = wintypes.BOOL
     hwnd = u32.GetForegroundWindow()
     if not hwnd:
         return None
@@ -300,6 +329,8 @@ def _active_window_win32() -> WindowInfo | None:
     h = float(rect.bottom - rect.top)
     if w <= 0 or h <= 0:
         return None
+    global _last_win32_hwnd
+    _last_win32_hwnd = int(hwnd)
     app = _win32_process_name(int(pid.value))
     return WindowInfo(
         pid=int(pid.value),
@@ -651,11 +682,123 @@ def move_tandem_window(x: int, y: int) -> bool:
     return bool(r2 and r2.strip() == "ok")
 
 
+def _focus_last_window_win32() -> bool:
+    import ctypes
+    from ctypes import wintypes
+
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    u32.GetForegroundWindow.argtypes = []
+    u32.GetForegroundWindow.restype = wintypes.HWND
+    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u32.IsWindow.argtypes = [wintypes.HWND]
+    u32.IsWindow.restype = wintypes.BOOL
+    u32.IsWindowVisible.argtypes = [wintypes.HWND]
+    u32.IsWindowVisible.restype = wintypes.BOOL
+    u32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    u32.GetWindow.restype = wintypes.HWND
+    u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    u32.GetWindowTextLengthW.restype = ctypes.c_int
+    u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    u32.SetForegroundWindow.restype = wintypes.BOOL
+    cur = u32.GetForegroundWindow()
+    if not cur:
+        return False
+    cur_pid = wintypes.DWORD(0)
+    u32.GetWindowThreadProcessId(cur, ctypes.byref(cur_pid))
+    if int(cur_pid.value) != os.getpid():
+        return False  # Tandem does not hold focus — leave the user's window alone
+
+    target = _last_win32_hwnd
+    if target and (not u32.IsWindow(target) or not u32.IsWindowVisible(target)):
+        target = 0
+    if not target:
+        # Walk z-order behind Tandem to find the topmost visible non-Tandem window.
+        GW_HWNDNEXT = 2
+        cand = u32.GetWindow(cur, GW_HWNDNEXT)
+        while cand:
+            if u32.IsWindowVisible(cand):
+                pid = wintypes.DWORD(0)
+                u32.GetWindowThreadProcessId(cand, ctypes.byref(pid))
+                if int(pid.value) and int(pid.value) != os.getpid() and u32.GetWindowTextLengthW(cand) > 0:
+                    target = int(cand)
+                    break
+            cand = u32.GetWindow(cand, GW_HWNDNEXT)
+    if not target:
+        return False
+    return bool(u32.SetForegroundWindow(target))
+
+
+def _focus_last_window_darwin() -> bool:
+    try:
+        from AppKit import NSRunningApplication, NSWorkspace
+    except Exception:
+        return False
+    front = NSWorkspace.sharedWorkspace().frontmostApplication()
+    if front is None:
+        return False
+    front_name = str(front.localizedName() or "").strip().lower()
+    if int(front.processIdentifier()) != os.getpid() and front_name != "tandem":
+        return False  # Tandem does not hold focus — leave the user's window alone
+    if _last_darwin_window is None:
+        return False
+    pid, title, bounds = _last_darwin_window
+    ok = False
+    try:
+        app = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        if app is not None:
+            # NSApplicationActivateIgnoringOtherApps = 1 << 1
+            ok = bool(app.activateWithOptions_(2))
+    except Exception:
+        pass
+    try:
+        import ApplicationServices as AS
+
+        app_elem = AS.AXUIElementCreateApplication(pid)
+        _set_ax_timeout(AS, app_elem)
+        err, windows = AS.AXUIElementCopyAttributeValue(app_elem, "AXWindows", None)
+        if err == 0 and windows:
+            chosen = None
+            bx, by, bw, bh = bounds
+            for w in windows:
+                _, wt = AS.AXUIElementCopyAttributeValue(w, "AXTitle", None)
+                if title and str(wt or "").strip() == title:
+                    chosen = w
+                    break
+                _, pos = AS.AXUIElementCopyAttributeValue(w, "AXPosition", None)
+                _, size = AS.AXUIElementCopyAttributeValue(w, "AXSize", None)
+                if pos is not None and size is not None:
+                    ok_p, p = AS.AXValueGetValue(pos, AS.kAXValueCGPointType, None)
+                    ok_s, s = AS.AXValueGetValue(size, AS.kAXValueCGSizeType, None)
+                    if ok_p and ok_s and abs(p.x - bx) <= 4 and abs(p.y - by) <= 4 and abs(s.width - bw) <= 4:
+                        chosen = w
+                        break
+            if chosen is not None:
+                AS.AXUIElementPerformAction(chosen, "AXRaise")
+        AS.AXUIElementSetAttributeValue(app_elem, "AXFrontmost", True)
+        ok = True
+    except Exception:
+        pass
+    return ok
+
+
 def focus_last_window() -> None:
-    """If Tandem's own window has focus, give it back to the previous one (Hyprland).
+    """If Tandem's own window has focus, give it back to the previous one.
 
     When it does not, this must do nothing: "last" would then be some other app,
     and the next command would land there."""
+    if sys.platform == "win32":
+        try:
+            _focus_last_window_win32()
+        except Exception:
+            pass
+        return
+    if sys.platform == "darwin":
+        try:
+            _focus_last_window_darwin()
+        except Exception:
+            pass
+        return
     if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
         win = parse_hyprland_window(_run_text(["hyprctl", "-j", "activewindow"], 0.5) or "null")
         if win is None or win.title not in OWN_TITLES:

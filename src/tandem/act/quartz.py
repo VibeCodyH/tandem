@@ -105,8 +105,22 @@ class QuartzBackend:
             time.sleep(0.004)
             return
         if e.kind == "scroll":
+            loc = (e.x, e.y) if e.x is not None and e.y is not None else self._cursor()
+            phase_field = getattr(Q, "kCGScrollWheelEventScrollPhase", None)
+            phase_began = getattr(Q, "kCGScrollPhaseBegan", 1)
+            phase_ended = getattr(Q, "kCGScrollPhaseEnded", 4)
             ev = Q.CGEventCreateScrollWheelEvent(self.source, Q.kCGScrollEventUnitLine, 2, e.dy, e.dx)
+            if hasattr(Q, "CGEventSetLocation"):
+                Q.CGEventSetLocation(ev, loc)
+            if phase_field is not None:
+                Q.CGEventSetIntegerValueField(ev, phase_field, phase_began)
             self._post(ev, e.flags)
+            if phase_field is not None:
+                end_ev = Q.CGEventCreateScrollWheelEvent(self.source, Q.kCGScrollEventUnitLine, 2, 0, 0)
+                if hasattr(Q, "CGEventSetLocation"):
+                    Q.CGEventSetLocation(end_ev, loc)
+                Q.CGEventSetIntegerValueField(end_ev, phase_field, phase_ended)
+                self._post(end_ev, e.flags)
             return
         if e.kind == "open":
             from ..open_target import CannotOpen, launch_target

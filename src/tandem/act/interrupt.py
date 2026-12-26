@@ -62,6 +62,7 @@ class UserInputMonitor:
         self.user_events = 0
         self.error: str | None = None
         self.travel = PointerTravel()
+        self._last_ptr: tuple[float, float] | None = None
         self._loop = None
         self._win_tid: int | None = None
         self._stop_r: int | None = None
@@ -83,6 +84,27 @@ class UserInputMonitor:
         self.user_events += 1
         if self.on_user_input:
             self.on_user_input(kind)
+
+    def handle_pointer_pos(self, x: float, y: float, tagged: bool, now: float | None = None) -> None:
+        """Filter absolute pointer moves (Windows/macOS) through PointerTravel.
+
+        Updating `_last_ptr` on tagged moves ensures Tandem's own pointer jumps
+        never produce a phantom delta on the user's next micro-tremor.
+        """
+        if tagged:
+            self._last_ptr = (float(x), float(y))
+            return
+        now = time.monotonic() if now is None else now
+        prev = self._last_ptr
+        self._last_ptr = (float(x), float(y))
+        if prev is None:
+            return
+        dx = int(round(x - prev[0]))
+        dy = int(round(y - prev[1]))
+        if dx == 0 and dy == 0:
+            return
+        if self.travel.moved(dx, dy, now):
+            self.handle("mouse_move", None, tagged=False, now=now)
 
     def idle_for(self) -> float:
         if self.last_user_input is None:
@@ -223,12 +245,18 @@ class UserInputMonitor:
             kind = kinds.get(etype)
             if kind:
                 tagged = Q.CGEventGetIntegerValueField(event, Q.kCGEventSourceUserData) == OUR_TAG
-                keycode = (
-                    Q.CGEventGetIntegerValueField(event, Q.kCGKeyboardEventKeycode) if kind == "key_down" else None
-                )
                 try:
-                    self.handle(kind, keycode, tagged)
-                except Exception:
+                    if kind == "mouse_move":
+                        loc = Q.CGEventGetLocation(event)
+                        self.handle_pointer_pos(loc.x, loc.y, tagged)
+                    else:
+                        keycode = (
+                            Q.CGEventGetIntegerValueField(event, Q.kCGKeyboardEventKeycode)
+                            if kind == "key_down"
+                            else None
+                        )
+                        self.handle(kind, keycode, tagged)
+                except BaseException:
                     pass
             return event
 
@@ -298,6 +326,8 @@ class UserInputMonitor:
             u32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
             u32.GetMessageW.restype = wintypes.BOOL
             k32.GetCurrentThreadId.restype = wintypes.DWORD
+            k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+            k32.GetModuleHandleW.restype = wintypes.HMODULE
         except Exception as exc:
             self.error = f"Win32 input hook unavailable: {exc}"
             self._ready.set()
@@ -305,39 +335,38 @@ class UserInputMonitor:
 
         def kbd_cb(nCode, wParam, lParam):
             if nCode >= 0 and wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                info = ctypes.cast(lParam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
-                tagged = int(info.dwExtraInfo) == OUR_TAG
-                code = ESC_KEYCODE if int(info.vkCode) == VK_ESCAPE else int(info.vkCode)
                 try:
+                    info = ctypes.cast(lParam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
+                    # Distinguish Tandem's own events by OUR_TAG (not LLKHF_INJECTED) so
+                    # assistive tools (eye-trackers, switch software, OSKs) can still stop us.
+                    tagged = int(info.dwExtraInfo) == OUR_TAG
+                    code = ESC_KEYCODE if int(info.vkCode) == VK_ESCAPE else int(info.vkCode)
                     self.handle("key_down", code, tagged)
-                except Exception:
+                except BaseException:
                     pass
             return u32.CallNextHookEx(None, nCode, wParam, lParam)
 
         def mouse_cb(nCode, wParam, lParam):
             if nCode >= 0:
-                info = ctypes.cast(lParam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
-                tagged = int(info.dwExtraInfo) == OUR_TAG
-                if wParam == WM_MOUSEMOVE:
-                    kind = "mouse_move"
-                elif wParam in (WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN):
-                    kind = "mouse_down"
-                elif wParam in (WM_MOUSEWHEEL, WM_MOUSEHWHEEL):
-                    kind = "scroll"
-                else:
-                    kind = ""
-                if kind:
-                    try:
-                        self.handle(kind, None, tagged)
-                    except Exception:
-                        pass
+                try:
+                    info = ctypes.cast(lParam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
+                    tagged = int(info.dwExtraInfo) == OUR_TAG
+                    if wParam == WM_MOUSEMOVE:
+                        self.handle_pointer_pos(float(info.pt.x), float(info.pt.y), tagged)
+                    elif wParam in (WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN):
+                        self.handle("mouse_down", None, tagged)
+                    elif wParam in (WM_MOUSEWHEEL, WM_MOUSEHWHEEL):
+                        self.handle("scroll", None, tagged)
+                except BaseException:
+                    pass
             return u32.CallNextHookEx(None, nCode, wParam, lParam)
 
         # Keep ctypes callback objects alive for the lifetime of the hooks.
         self._win_kbd_proc = HOOKPROC(kbd_cb)
         self._win_mouse_proc = HOOKPROC(mouse_cb)
-        kh = u32.SetWindowsHookExW(WH_KEYBOARD_LL, self._win_kbd_proc, None, 0)
-        mh = u32.SetWindowsHookExW(WH_MOUSE_LL, self._win_mouse_proc, None, 0)
+        hmod = k32.GetModuleHandleW(None)
+        kh = u32.SetWindowsHookExW(WH_KEYBOARD_LL, self._win_kbd_proc, hmod, 0)
+        mh = u32.SetWindowsHookExW(WH_MOUSE_LL, self._win_mouse_proc, hmod, 0)
         if not kh or not mh:
             if kh:
                 u32.UnhookWindowsHookEx(kh)

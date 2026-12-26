@@ -31,6 +31,7 @@ class Listener:
         muted: Callable[[], bool] = lambda: False,
         end_silence_ms: Callable[[], int] = lambda: 900,
         on_level: Callable[[float], None] = lambda level: None,
+        on_speech_start: Callable[[], None] = lambda: None,
         on_transcribing: Callable[[], None] = lambda: None,
         on_problem: Callable[[str], None] = lambda message: None,
         mic: Callable[..., object] = mic_chunks,
@@ -46,6 +47,7 @@ class Listener:
         self.muted = muted
         self.end_silence_ms = end_silence_ms
         self.on_level = on_level
+        self.on_speech_start = on_speech_start
         self.on_transcribing = on_transcribing
         self.on_problem = on_problem
         self.mic = mic
@@ -71,6 +73,10 @@ class Listener:
         self.on_level(pcm_rms(chunk))
         self.vad.hangover_ms = 300 if over else self.end_silence_ms()
         for ev in self.vad.feed(chunk):
+            if ev.kind == "start":
+                if not over:
+                    self.on_speech_start()
+                continue
             if ev.kind != "end" or not ev.pcm:
                 continue
             tail = max(0, ev.silent_ms - TAIL_MS) * rate // 1000 * 2

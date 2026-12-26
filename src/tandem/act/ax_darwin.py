@@ -21,6 +21,15 @@ MAX_TARGETS = 200
 MAX_NODES = 1600
 MAX_DEPTH = 24
 MIN_SIZE = 4.0
+AX_MESSAGING_TIMEOUT_S = 0.2
+
+
+def _set_ax_timeout(AS: Any, elem: Any, timeout_s: float = AX_MESSAGING_TIMEOUT_S) -> None:
+    if elem is not None and hasattr(AS, "AXUIElementSetMessagingTimeout"):
+        try:
+            AS.AXUIElementSetMessagingTimeout(elem, float(timeout_s))
+        except Exception:
+            pass
 
 # Map Apple AXRole (and optional AXSubrole overrides) to Tandem's normalized
 # role names (matching AT-SPI names used by Controls.FIELD_ROLES / CONTENT_ROLES).
@@ -193,6 +202,7 @@ def _find_window_elem(AS: Any, win: WindowInfo) -> Any:
     app_elem = AS.AXUIElementCreateApplication(win.pid)
     if app_elem is None:
         return None
+    _set_ax_timeout(AS, app_elem)
     _wake_chromium(AS, app_elem)
     for key in ("AXFocusedWindow", "AXMainWindow"):
         w = _attr(AS, app_elem, key)
@@ -323,6 +333,7 @@ def still_there(target: Any, win: WindowInfo, *, _as_mod: Any = None) -> Any:
         AS = _as_mod
         if AS is None:
             import ApplicationServices as AS  # type: ignore[no-redef]
+        _set_ax_timeout(AS, elem)
         if _attr(AS, elem, "AXEnabled") is False or _attr(AS, elem, "AXHidden") is True:
             return None
         ax_role = _attr(AS, elem, "AXRole") or ""
