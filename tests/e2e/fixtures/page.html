@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tandem e2e chromium</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 12px; font: 14px sans-serif; background: #fff; }
+  #grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  button { font: inherit; padding: 8px 6px; }
+  .row { display: flex; gap: 8px; margin-top: 8px; align-items: center; }
+  #text { flex: 1; font: inherit; padding: 7px; }
+  #list { overflow-y: auto; height: 150px; border: 1px solid #888;
+          margin-top: 4px; }
+  #list div { padding: 6px 8px; border-bottom: 1px solid #ddd; cursor: default; }
+  p { margin: 8px 0 0; }
+</style>
+</head>
+<body>
+<div id="grid"></div>
+<div class="row">
+  <button data-widget="icon-btn" aria-label="Refresh view" title="Refresh view">
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+      <path d="M8 2a6 6 0 1 1-5.7 4" fill="none" stroke="currentColor"
+            stroke-width="2"/>
+      <path d="M1 1v4h4" fill="none" stroke="currentColor" stroke-width="2"/>
+    </svg>
+  </button>
+  <input data-widget="text-field" id="text" placeholder="Type here">
+  <label><input data-widget="checkbox" id="check" type="checkbox">
+    Enable option</label>
+</div>
+<div class="row">
+  <button data-widget="disabled-btn" disabled>Disabled</button>
+  <button data-widget="delayed-btn">Delayed</button>
+  <input data-widget="picker" id="picker" aria-label="Pick a date" readonly>
+</div>
+<p>Items:</p>
+<div id="list" data-widget="list"></div>
+<script>
+"use strict";
+const APP = new URLSearchParams(location.search).get("app") || "chromium";
+
+// One at a time: sent side by side, they can be written down in the wrong order.
+let sent = Promise.resolve();
+
+function emit(widget, event, x, y, button, text) {
+  const body = JSON.stringify({app: APP, widget, event, x, y, button, text});
+  sent = sent.then(() => fetch("/log", {method: "POST", body})).catch(() => {});
+}
+
+function clickOf(e) {
+  return [Math.round(e.clientX), Math.round(e.clientY), e.button + 1];
+}
+
+const grid = document.getElementById("grid");
+for (let i = 1; i <= 12; i++) {
+  const id = "btn-" + String(i).padStart(2, "0");
+  const b = document.createElement("button");
+  b.dataset.widget = id;
+  b.textContent = "Button " + i;
+  b.addEventListener("click", (e) => {
+    const [x, y, button] = clickOf(e);
+    emit(id, "clicked", x, y, button, null);
+  });
+  grid.appendChild(b);
+}
+
+document.querySelector('[data-widget="icon-btn"]')
+  .addEventListener("click", (e) => {
+    const [x, y, button] = clickOf(e);
+    emit("icon-btn", "clicked", x, y, button, null);
+  });
+
+document.querySelector('[data-widget="delayed-btn"]')
+  .addEventListener("click", (e) => {
+    const [x, y, button] = clickOf(e);
+    setTimeout(() => emit("delayed-btn", "clicked", x, y, button, null), 700);
+  });
+
+document.getElementById("text").addEventListener("input", (e) => {
+  emit("text-field", "changed", null, null, null, e.target.value);
+});
+
+document.getElementById("check").addEventListener("change", (e) => {
+  emit("checkbox", "toggled", null, null, null,
+       e.target.checked ? "checked" : "unchecked");
+});
+
+document.getElementById("picker").addEventListener("click", (e) => {
+  const [x, y, button] = clickOf(e);
+  emit("picker", "clicked", x, y, button, null);
+});
+
+const list = document.getElementById("list");
+for (let i = 0; i < 60; i++) {
+  const id = "row-" + String(i).padStart(2, "0");
+  const d = document.createElement("div");
+  d.dataset.widget = id;
+  d.textContent = "Row " + i;
+  d.addEventListener("click", (e) => {
+    const [x, y, button] = clickOf(e);
+    emit(id, "clicked", x, y, button, null);
+  });
+  list.appendChild(d);
+}
+
+function snapshot() {
+  const geom = {};
+  document.querySelectorAll("[data-widget]").forEach((el) => {
+    const r = el.getBoundingClientRect();
+    geom[el.dataset.widget] = [Math.round(r.x), Math.round(r.y),
+                               Math.round(r.width), Math.round(r.height)];
+  });
+  // Lets the harness translate viewport coords into client-area coords.
+  geom.__window = [window.outerWidth, window.outerHeight,
+                   window.innerWidth, window.innerHeight];
+  return geom;
+}
+
+function sendGeom() {
+  fetch("/geom", {method: "POST", body: JSON.stringify(snapshot())});
+}
+
+list.addEventListener("scroll", sendGeom);
+window.addEventListener("load", () => {
+  sendGeom();
+  setTimeout(sendGeom, 400);
+  setTimeout(sendGeom, 1500);
+});
+setInterval(sendGeom, 500);
+sendGeom();
+</script>
+</body>
+</html>

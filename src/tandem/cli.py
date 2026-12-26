@@ -77,6 +77,12 @@ def _perm_checks_linux() -> list[tuple[str, str, str]]:
     rows: list[tuple[str, str, str]] = []
     wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
     hypr = bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"))
+    sway = bool(os.environ.get("SWAYSOCK"))
+    from .needs import _qt, desktop_problem
+
+    problem = desktop_problem()
+    rows.append(("Desktop", "LIMITED" if problem else "ok", "Hyprland, Sway or X11"))
+    rows.append(("Tandem window", "ok" if _qt() else "MISSING", "PyQt6 or PySide6"))
 
     # 1. Screen capture
     if wayland:
@@ -87,6 +93,8 @@ def _perm_checks_linux() -> list[tuple[str, str, str]]:
     # 2. Pointer positioning
     if hypr:
         rows.append(("Pointer control", "ok" if shutil.which("hyprctl") else "MISSING", "hyprctl (Hyprland multi-monitor cursor)"))
+    elif sway:
+        rows.append(("Pointer control", "ok" if shutil.which("swaymsg") else "MISSING", "swaymsg (Sway cursor)"))
     elif wayland:
         ok = bool(shutil.which("ydotool") or os.access("/dev/uinput", os.W_OK))
         rows.append(("Pointer control", "ok" if ok else "MISSING", "uinput / ydotool"))
@@ -95,8 +103,12 @@ def _perm_checks_linux() -> list[tuple[str, str, str]]:
 
     # 3. Click / key / scroll injection
     can_uinput = os.access("/dev/uinput", os.W_OK)
-    can_inject = can_uinput or bool(shutil.which("ydotool") or (not wayland and shutil.which("xdotool")))
-    rows.append(("Post events", "ok" if can_inject else "MISSING", "/dev/uinput (evdev) for --live / Drive"))
+    can_inject = can_uinput or bool(
+        shutil.which("ydotool")
+        or (not wayland and shutil.which("xdotool"))
+        or ((sway or hypr) and shutil.which("wlrctl") and shutil.which("wtype"))
+    )
+    rows.append(("Post events", "ok" if can_inject else "MISSING", "clicks, keys and scrolling for --live / Drive"))
 
     # 4. Unicode typing
     if wayland:
@@ -121,7 +133,7 @@ def _perm_checks_linux() -> list[tuple[str, str, str]]:
     # 6. AT-SPI2 Accessibility
     from .act.ax import is_trusted
 
-    rows.append(("Accessibility", "ok" if is_trusted() else "optional", "AT-SPI2 (pyatspi) UI inspection"))
+    rows.append(("Accessibility", "ok" if is_trusted() else "optional", "click by name and number (python3-gobject, at-spi2-core)"))
 
     # 7. PipeWire / PulseAudio Microphone
     from .audio.sources import list_linux_audio_sources
@@ -135,6 +147,11 @@ def _perm_checks_linux() -> list[tuple[str, str, str]]:
     else:
         mic_status = "MISSING"
     rows.append(("Microphone", mic_status, "pw-record / PipeWire (--voice, Live)"))
+
+    from .audio.stt import ParakeetLocalTranscription
+
+    rows.append(("Offline speech", "ok" if ParakeetLocalTranscription.is_available() else "optional",
+                 "no key or network needed to listen: tandem voice-setup"))
     return rows
 
 
@@ -223,14 +240,33 @@ PERM_PANES = {
     "Post events": ("Privacy_Accessibility", "Accessibility",
                     "live mode cannot post clicks or keys."),
 }
-LINUX_FIXES = {
-    "Screen capture": "Install grim for Wayland screen capture: sudo dnf install grim (or pacman -S grim).",
-    "Pointer control": "On Hyprland ensure hyprctl is in PATH; on X11 install xdotool.",
-    "Post events": "Add your user to the input group for /dev/uinput access: sudo usermod -aG input $USER (then re-login).",
-    "Text typing": "Install wtype for Wayland UTF-8 typing: sudo dnf install wtype (or pacman -S wtype).",
-    "Input Monitoring": "Add your user to the input group so Esc x2 and pause-on-touch work: sudo usermod -aG input $USER (then re-login).",
-    "Microphone": "Install PipeWire tools (pw-record): sudo dnf install pipewire-utils.",
-}
+# Missing programs are not here: `needs.py` turns those into one install command.
+LINUX_INPUT_ACCESS = (
+    "Tandem cannot {what}. Run this, then restart the computer (it lets programs you run read and send "
+    "keyboard and mouse input):\n"
+    "       echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\", OPTIONS+=\"static_node=uinput\"' | "
+    "sudo tee /etc/udev/rules.d/60-tandem.rules; sudo usermod -aG input $USER")
+
+
+def linux_fixes(perms: list[tuple[str, str, str]]) -> list[str]:
+    from . import needs
+
+    fixes = []
+    absent = needs.missing()
+    if absent:
+        cmd = needs.install_command(absent)
+        what = ", ".join(n[0] for n in absent)
+        fixes.append(f"Some system packages are missing, for {what}. Install them with:\n       " + (
+            " ".join(cmd) if cmd else "your package manager: " + " ".join(p for n in absent for p in n[3]["dnf"])))
+    status = {name: s for name, s, _ in perms}
+    blocked = [text for name, text in (("Post events", "press keys and click"),
+                                       ("Input Monitoring", "notice Esc twice, or you taking the mouse back"))
+               if status.get(name) == "MISSING"]
+    if blocked and not any("Esc twice" in n[0] for n in absent):
+        fixes.append(LINUX_INPUT_ACCESS.format(what=", or ".join(blocked)))
+    if status.get("Desktop") == "LIMITED":
+        fixes.append(needs.desktop_problem())
+    return fixes
 
 
 def _host_app() -> str:
@@ -243,7 +279,8 @@ def _host_app() -> str:
 def doctor_fixes(perms: list[tuple[str, str, str]], key_vendors: set[str], local_up: set[str], cfg: Config,
                  host_app: str = "your terminal app") -> list[str]:
     """Plain-word fixes for what `doctor` found. Empty list = nothing to fix."""
-    fixes: list[str] = []
+    macos = any(p[0] == "Screen Recording" for p in perms)
+    fixes: list[str] = [] if macos else linux_fixes(perms)
     for name, status, _why in perms:
         if status.startswith("ok") or status == "optional":
             continue
@@ -251,17 +288,8 @@ def doctor_fixes(perms: list[tuple[str, str, str]], key_vendors: set[str], local
             if status == "DENIED":
                 fixes.append(f"Microphone is blocked for {host_app}. Only needed for --voice. Turn it on in "
                              "System Settings > Privacy & Security > Microphone, then restart the app.")
-            elif status == "MISSING" and sys.platform != "darwin":
-                fixes.append(LINUX_FIXES["Microphone"])
             continue
-        if sys.platform != "darwin" and name in LINUX_FIXES and name != "Screen Recording":
-            # Keep macOS PERM_PANES behavior if caller passed macOS permission labels in tests
-            if any(p[0] == "Screen Recording" for p in perms):
-                pass
-            else:
-                fixes.append(LINUX_FIXES[name])
-                continue
-        if name not in PERM_PANES:
+        if name not in PERM_PANES or not macos:
             continue
         pane, label, effect = PERM_PANES[name]
         fixes.append(f"{name} is off, so {effect} Open System Settings > Privacy & Security > {label}, turn on "
@@ -439,18 +467,24 @@ async def _run_async(args, cfg: Config) -> int:
     killswitch = KillSwitch()
     exec_backend = make_live_backend() if live else DryRunBackend()
     executor = Executor(exec_backend, clock, killswitch, live=live)
+    if live:
+        from .act.aim import aim
+
+        executor.aim = aim
     gate = SafetyGate(decider, threshold=cfg.risk_threshold, timeout_s=cfg.risk_timeout_s, mode=cfg.risk_check,
                       confirm=terminal_confirm, live=live)
     tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
     from .act.ax import active_window, element_chain
+    from .brain.controls import Controls
 
     brain = Brain(
         provider=provider, decider=decider, ring=ring, executor=executor, gate=gate, clock=clock,
         telemetry=tele, tasks=tasks, killswitch=killswitch, printer=out, cursor=cursor_position,
         ax_chain=element_chain, active_window=active_window,
-        config=BrainConfig(max_turns=cfg.max_turns, max_seconds=cfg.max_seconds, max_tokens=cfg.max_tokens,
+        controls=Controls(),
+        config=BrainConfig(max_turns=cfg.turns_for(live), max_seconds=cfg.seconds_for(live), max_tokens=cfg.max_tokens,
                            frames_per_turn=cfg.frames_per_turn, app_response_timeout_s=cfg.app_response_timeout_s,
-                           coordinate_space=cfg.coordinate_space,
+                           coordinate_space=cfg.coordinate_space, tool_calls=cfg.tool_calls,
                            incognito_shield=cfg.incognito_shield,
                            dry_run=not live, show_events=not args.quiet),
     )
@@ -518,7 +552,7 @@ async def _run_async(args, cfg: Config) -> int:
     print(f"log: {tele.path}")
     tele.close()
     tasks.close()
-    ok = {"done", "max_turns"} | ({"unverified"} if not live else set())  # dry-run cannot verify
+    ok = {"done"} | ({"unverified", "max_turns"} if not live else set())  # dry-run cannot verify
     return 0 if result.status in ok else 1
 
 
@@ -728,6 +762,15 @@ def build_parser() -> argparse.ArgumentParser:
     app_p.add_argument("--live", action="store_true", help="start always-on Live mode immediately")
     app_p.set_defaults(func=cmd_app)
 
+    app_p.add_argument("--asleep", action="store_true", help='start listening only for "wake up" (needs `tandem voice-setup`)')
+
+    sub.add_parser("voice-setup", help="install offline speech recognition (no key, no network, instant stop)").set_defaults(
+        func=cmd_voice_setup
+    )
+    auto_p = sub.add_parser("autostart", help='start Tandem asleep at login, ready for "wake up"')
+    auto_p.add_argument("state", choices=["on", "off"])
+    auto_p.set_defaults(func=cmd_autostart)
+
     summon_p = sub.add_parser("summon", help="bring up hovering Tandem bar & start talking (or stop & hide to tray)")
     summon_p.add_argument("--live", action="store_true", help="use experimental realtime Live mode instead of Voice mode")
     summon_p.set_defaults(func=cmd_summon)
@@ -796,9 +839,36 @@ def cmd_app(args) -> int:
         os.environ["TANDEM_START_VOICE"] = "1"
     if getattr(args, "live", False):
         os.environ["TANDEM_START_LIVE"] = "1"
+    if getattr(args, "asleep", False):
+        os.environ["TANDEM_START_ASLEEP"] = "1"
     from .ui.app import main as ui_main
 
     return int(ui_main() or 0)
+
+
+def cmd_voice_setup(args) -> int:
+    from .voice_setup import install
+
+    return _setup(install)
+
+
+def cmd_autostart(args) -> int:
+    from .voice_setup import set_autostart
+
+    return _setup(lambda: set_autostart(args.state == "on"))
+
+
+def _setup(step) -> int:
+    import httpx
+
+    from .voice_setup import SetupError
+
+    try:
+        step()
+    except (SetupError, httpx.HTTPError, OSError) as exc:
+        print(f"Failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def cmd_summon(args) -> int:

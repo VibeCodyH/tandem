@@ -1,6 +1,6 @@
 """Accessibility helpers: read the element under a point, query elements, press.
 
-- Linux: AT-SPI2 via `pyatspi` (plus Hyprland active window metadata).
+- Linux: AT-SPI2, see `atspi.py`.
 - macOS: ApplicationServices AXUIElement.
 
 All calls fail soft (return [] / False) so the agent keeps working from pixels
@@ -62,167 +62,25 @@ def _describe_darwin(AS, elem) -> AXElement:
 
 
 # ----------------------------------------------------------------------- Linux
-def _describe_atspi(node) -> AXElement:
-    import pyatspi
-
-    role = ""
-    title = ""
-    desc = ""
-    val = ""
-    x = y = w = h = 0.0
-    try:
-        role = node.getRoleName() or ""
-    except Exception:
-        pass
-    try:
-        title = node.name or ""
-    except Exception:
-        pass
-    try:
-        desc = node.description or ""
-    except Exception:
-        pass
-    try:
-        # Never read password fields!
-        if "password" not in role.lower():
-            text_iface = node.queryText()
-            if text_iface and text_iface.characterCount > 0:
-                val = text_iface.getText(0, min(80, text_iface.characterCount))
-    except Exception:
-        pass
-    try:
-        comp = node.queryComponent()
-        ext = comp.getExtents(pyatspi.DESKTOP_COORDS)
-        x, y, w, h = float(ext.x), float(ext.y), float(ext.width), float(ext.height)
-    except Exception:
-        pass
-    return AXElement(role=role, title=title, description=desc, value=val, x=x, y=y, w=w, h=h, ref=node)
+def _from_target(t) -> AXElement:
+    return AXElement(role=t.role, title=t.name, x=t.x, y=t.y, w=t.w, h=t.h, ref=t.ref)
 
 
-def _element_chain_linux(gx: float, gy: float, depth: int = 4) -> list[AXElement]:
-    try:
-        import pyatspi
-    except Exception:
-        return []
-    try:
-        desktop = pyatspi.Registry.getDesktop(0)
-    except Exception:
-        return []
-    ix, iy = int(round(gx)), int(round(gy))
-    found = None
-    for app in desktop:
-        if app is None:
-            continue
-        try:
-            for win in app:
-                if win is None:
-                    continue
-                try:
-                    comp = win.queryComponent()
-                    ext = comp.getExtents(pyatspi.DESKTOP_COORDS)
-                    if not (ext.x <= ix < ext.x + ext.width and ext.y <= iy < ext.y + ext.height):
-                        continue
-                    cur = win
-                    for _ in range(16):
-                        try:
-                            child = cur.queryComponent().getAccessibleAtPoint(ix, iy, pyatspi.DESKTOP_COORDS)
-                        except Exception:
-                            break
-                        if child is None or child == cur:
-                            break
-                        cur = child
-                    found = cur
-                    break
-                except Exception:
-                    continue
-        except Exception:
-            continue
-        if found is not None:
-            break
-    if found is None:
-        return []
-    chain = [_describe_atspi(found)]
-    cur = found
-    for _ in range(depth):
-        try:
-            parent = cur.parent
-        except Exception:
-            break
-        if parent is None:
-            break
-        d = _describe_atspi(parent)
-        if d.role in {"application", "desktop frame"}:
-            break
-        chain.append(d)
-        cur = parent
-    return chain
+def query_actionable_elements(max_elements: int = 120) -> list[dict]:
+    """What can be clicked in the active window (Linux AT-SPI2 & macOS AXUIElement)."""
+    from .atspi import read_window
 
-
-def query_actionable_elements(target_app: str | None = None, max_elements: int = 120) -> list[dict]:
-    """Return actionable UI elements (buttons, links, inputs, menu items) via AT-SPI2."""
-    if sys.platform == "darwin":
-        return []
-    try:
-        import pyatspi
-    except Exception:
-        return []
-    try:
-        desktop = pyatspi.Registry.getDesktop(0)
-    except Exception:
-        return []
-    wanted_roles = {
-        "push button", "toggle button", "check box", "radio button", "menu item",
-        "text", "entry", "combo box", "link", "page tab", "list item", "tree item",
-        "spin button", "slider",
-    }
-    results: list[dict] = []
-
-    def walk(node, depth: int = 0) -> None:
-        if len(results) >= max_elements or depth > 10 or node is None:
-            return
-        try:
-            role = (node.getRoleName() or "").lower()
-            if role in wanted_roles:
-                d = _describe_atspi(node)
-                if d.w > 2 and d.h > 2 and (d.title or d.description or d.value):
-                    results.append(
-                        {
-                            "role": d.role,
-                            "title": d.title or d.description or d.value,
-                            "x": d.x,
-                            "y": d.y,
-                            "w": d.w,
-                            "h": d.h,
-                        }
-                    )
-            for child in node:
-                if len(results) >= max_elements:
-                    break
-                walk(child, depth + 1)
-        except Exception:
-            return
-
-    for app in desktop:
-        if app is None:
-            continue
-        try:
-            aname = (app.name or "").lower()
-            if target_app and target_app.lower() not in aname:
-                continue
-            for win in app:
-                walk(win, 0)
-                if len(results) >= max_elements:
-                    return results
-        except Exception:
-            continue
-    return results
+    named = [t for t in read_window().targets if t.name]
+    return [{"role": t.role, "title": t.name, "x": t.x, "y": t.y, "w": t.w, "h": t.h} for t in named[:max_elements]]
 
 
 # ------------------------------------------------------------------ public API
 def element_chain(gx: float, gy: float, depth: int = 4) -> list[AXElement]:
     """The element at a global point plus up to `depth` ancestors."""
     if sys.platform != "darwin":
-        return _element_chain_linux(gx, gy, depth)
+        from .atspi import nodes_at
+
+        return [_from_target(t) for t in nodes_at(gx, gy, depth)]
     try:
         import ApplicationServices as AS
     except Exception:
@@ -251,12 +109,9 @@ def press(element: AXElement) -> bool:
     """Press/click the element via Accessibility (live mode only). True on success."""
     if sys.platform != "darwin":
         try:
-            act = element.ref.queryAction()
-            if act and act.nActions > 0:
-                return bool(act.doAction(0))
+            return element.ref.get_n_actions() > 0 and bool(element.ref.do_action(0))
         except Exception:
             return False
-        return False
     try:
         import ApplicationServices as AS
 
@@ -267,12 +122,9 @@ def press(element: AXElement) -> bool:
 
 def is_trusted() -> bool:
     if sys.platform != "darwin":
-        try:
-            import pyatspi
+        from .atspi import is_available
 
-            return pyatspi.Registry.getDesktop(0) is not None
-        except Exception:
-            return False
+        return is_available()
     try:
         import ApplicationServices as AS
 
@@ -287,6 +139,16 @@ def active_window() -> str | None:
     Ignores Tandem's own floating HUD/overlay windows and always fails soft.
     """
     if sys.platform == "darwin":
+        try:
+            from ..capture.displays import active_window_info
+
+            win = active_window_info()
+            if win is not None:
+                if win.app and win.title and win.title != win.app:
+                    return f"{win.app} — {win.title[:80]}"
+                return (win.app or win.title[:80]) or None
+        except Exception:
+            pass
         try:
             from AppKit import NSWorkspace
 

@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import json
+import sys
+import tempfile
 import time
+
+import pytest
 
 from tandem.act.events import OSEvent
 from tandem.act.interrupt import ESC_KEYCODE, UserInputMonitor
@@ -58,6 +62,7 @@ def test_parse_sway_wlr_and_xrandr():
     assert len(xr) == 2 and xr[0].name == "DP-1" and xr[1].x == 2560.0
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux evdev keymap only")
 def test_all_tandem_keys_mapped_to_linux_evdev():
     for key in KEY_CODES:
         assert key in LINUX_KEY_NAMES
@@ -140,21 +145,22 @@ def test_stt_auto_and_gemini_resolution(monkeypatch):
     assert isinstance(stt, GeminiTranscription)
 
 
-def test_pcm_rms_and_ipc_roundtrip(tmp_path, monkeypatch):
+def test_pcm_rms_and_ipc_roundtrip(monkeypatch):
     assert pcm_rms(b"\x00\x00" * 100) == 0.0
     assert pcm_rms((b"\x00\x20") * 100) > 0.4
 
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
-    received = []
-    srv = IPCServer(lambda req: (received.append(req), {"ok": True, "echo": req.get("action")})[1])
-    srv.start()
-    try:
-        time.sleep(0.05)
-        res = send_ctl("voice")
-        assert res["ok"] is True and res["echo"] == "voice"
-        assert received == [{"action": "voice"}]
-    finally:
-        srv.stop()
+    with tempfile.TemporaryDirectory(prefix="tnd-") as short_dir:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", short_dir)
+        received = []
+        srv = IPCServer(lambda req: (received.append(req), {"ok": True, "echo": req.get("action")})[1])
+        srv.start()
+        try:
+            time.sleep(0.05)
+            res = send_ctl("voice")
+            assert res["ok"] is True and res["echo"] == "voice"
+            assert received == [{"action": "voice"}]
+        finally:
+            srv.stop()
 
 
 def test_codex_provider_registry_and_discovery_ranking():
@@ -172,6 +178,8 @@ def test_codex_provider_registry_and_discovery_ranking():
     assert ranked[0] == "gpt-6.3-astra"
     assert ranked[1] == "gpt-5.4"
     assert "openai:gpt-6.3-astra" in CURATED_PLANNER_MODELS
+    assert "openai-compatible:tandem-holo31-4b-r2" in CURATED_PLANNER_MODELS
+    assert "openai-compatible:tandem-holo31-4b-r2-q4km" in CURATED_PLANNER_MODELS
     assert image_part(Frame(b"jpg", 10, 10, 0.0))["detail"] == "high"
 
 
@@ -315,9 +323,34 @@ def test_subscription_cli_providers_registered():
     assert isinstance(get_provider("gemini-cli:default", Config()), GeminiCLIProvider)
 
 
+def wtype_key_numbers(args):
+    """The key each character gets, the way wtype counts them."""
+    keys, out, args, options = {}, [], list(args), True
+    while args:
+        arg = args.pop(0)
+        if options and arg == "--":
+            options = False
+        elif options and arg == "-p":
+            keys.setdefault(("name", args.pop(0)), len(keys) + 1)
+        else:
+            assert not (options and arg.startswith("-")), f"wtype would read {arg!r} as an option"
+            out += [(ch, keys.setdefault(ch, len(keys) + 1)) for ch in arg]
+    return out
 
 
+@pytest.mark.parametrize("text", [
+    " and more", "a b", "abcdefghijklm n", "abcdefghijkl m", "nospace", "-", "--help me", "-Яна -x", "~/notes & (x+y)*[z]={1|2}?;:'\"<>,.@#$%^`\\!",
+    "Zoë, Żółć and Яна.", "Яна", " Я", "Съешь же ещё этих мягких французских булок, да выпей чаю.",
+    "".join(map(chr, range(0x4E00, 0x4E00 + 200))),
+])
+def test_only_keys_that_write_are_used_for_all_but_plain_letters_and_digits(text):
+    """To Chromium, key 1 is Escape, 14 Backspace, 15 Tab, 28 Enter, 29 Ctrl, 42 Shift and 59 on are F keys."""
+    from tandem.act.linux import wtype_runs
 
-
-
-
+    typed = ""
+    for run, args in wtype_runs(text):
+        numbers = wtype_key_numbers(args)
+        assert "".join(ch for ch, _ in numbers) == run
+        assert not [(ch, n) for ch, n in numbers if not (ch.isascii() and ch.isalnum()) and (n in (1, 14, 15, 28, 29, 42) or n > 53)]
+        typed += run
+    assert typed == text

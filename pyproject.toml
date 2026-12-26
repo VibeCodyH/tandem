@@ -37,7 +37,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-ui = ["PySide6>=6.6.0"]
+ui = ["PySide6-Essentials>=6.6.0"]
 voice = ["sounddevice>=0.4.6"]
 dev = ["pytest>=8.0.0"]
 

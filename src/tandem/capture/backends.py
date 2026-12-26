@@ -31,7 +31,7 @@ class GrimBackend:
 
     name = "grim"
 
-    def __init__(self, shows_cursor: bool = True, fmt: str = "ppm") -> None:
+    def __init__(self, shows_cursor: bool = False, fmt: str = "ppm") -> None:
         if not shutil.which("grim"):
             raise CaptureError("grim not found in PATH (install grim for Wayland capture)")
         if not os.environ.get("WAYLAND_DISPLAY"):
@@ -99,7 +99,7 @@ def _wait(fn, timeout: float = 5.0):
 class SCKBackend:
     name = "screencapturekit"
 
-    def __init__(self, exclude_bundle_ids: list[str] | None = None, shows_cursor: bool = True):
+    def __init__(self, exclude_bundle_ids: list[str] | None = None, shows_cursor: bool = False):
         import ScreenCaptureKit  # noqa: F401  (import check)
 
         self.exclude = set(exclude_bundle_ids or [])

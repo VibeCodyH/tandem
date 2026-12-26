@@ -351,12 +351,13 @@ class Session:
             telemetry=self.telemetry,
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",
-                max_turns=cfg.max_turns,
-                max_seconds=cfg.max_seconds,
+                max_turns=cfg.turns_for(self.mode != "dry-run"),
+                max_seconds=cfg.seconds_for(self.mode != "dry-run"),
                 max_tokens=cfg.max_tokens,
                 frames_per_turn=cfg.frames_per_turn,
                 app_response_timeout_s=cfg.app_response_timeout_s,
                 coordinate_space=cfg.coordinate_space,
+                tool_calls=cfg.tool_calls,
             ),
         )
         if self.state:
@@ -401,7 +402,7 @@ class Session:
         try:
             await self.publish_tasks()
             await self.label("Thinking")
-            async with asyncio.timeout(self.cfg.max_seconds):
+            async with asyncio.timeout(self.cfg.seconds_for(self.mode != "dry-run")):
                 await self.fresh()
                 result = await b.run(t.title)
             self.tasks.note(result.summary or result.status, t.id)

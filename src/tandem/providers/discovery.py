@@ -40,6 +40,8 @@ CURATED_PLANNER_MODELS: list[str] = [
     "openrouter:anthropic/claude-opus-5.5",
     "openrouter:anthropic/claude-sonnet-5.5",
     "openrouter:anthropic/claude-haiku-5.5",
+    "openai-compatible:tandem-holo31-4b-r2",
+    "openai-compatible:tandem-holo31-4b-r2-q4km",
     "ollama:qwen3-vl:4b",
     "fake:demo",
 ]

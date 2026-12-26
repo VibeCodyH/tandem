@@ -24,6 +24,7 @@ from ..decide import base as q
 from ..decide.base import Answer, Decider
 from ..decide.local import LocalDecider
 from ..types import Frame
+from .shield import HIGH_RISK_PATTERN, normalize_for_guard
 
 DENY_TEXT = re.compile(
     r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
@@ -37,6 +38,8 @@ CONFIRM_COMBOS = [
     {"cmd", "q"},
     {"cmd", "option", "escape"},
     {"cmd", "control", "q"},
+    {"control", "q"},
+    {"option", "f4"},
 ]
 SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown", "home", "end", "space"}
 # Navigation / clipboard / view combos that cannot send, delete or buy anything.
@@ -44,6 +47,9 @@ SAFE_COMBOS = [
     {"cmd", "l"}, {"cmd", "t"}, {"cmd", "f"}, {"cmd", "c"}, {"cmd", "a"}, {"cmd", "z"},
     {"cmd", "space"}, {"cmd", "tab"}, {"cmd", "shift", "t"}, {"cmd", "r"}, {"cmd", "["}, {"cmd", "]"},
     {"cmd", "="}, {"cmd", "-"}, {"shift", "tab"}, {"cmd", "shift", "tab"}, {"control", "tab"},
+    {"control", "l"}, {"control", "t"}, {"control", "f"}, {"control", "a"}, {"control", "z"},
+    {"control", "shift", "t"}, {"control", "="}, {"control", "-"}, {"control", "0"},
+    {"control", "shift", "tab"}, {"option", "tab"}, {"option", "left"}, {"option", "right"},
 ]
 CHECK_VERBS = {"click", "double", "drag", "type", "press"}
 
@@ -66,6 +72,22 @@ def normalized_score(a: Answer, levels: int) -> float | None:
     return max(0.0, min(1.0, s))
 
 
+RISKY_BUTTON = re.compile(
+    r"\b(?:discard|do\s*n[o']?t\s+save|close\s+without\s+saving|empty|shut\s*down|power\s+off|restart|reboot|revert)\b", re.I
+)
+
+
+def risky_control(name: str) -> bool:
+    """Is a control with this label one to ask about first? Buttons have short
+    names; a long one is content, such as a headline that mentions deleting."""
+    name = " ".join(normalize_for_guard(name).split())
+    if re.match(r"(format|sign (in|up)|log in)\b", name, re.I):
+        return False
+    if len(name.split()) > 5:  # "Send message to Alex and Sam" still says what it does first
+        name = name.split()[0]
+    return bool(HIGH_RISK_PATTERN.search(name) or RISKY_BUTTON.search(name))
+
+
 class SafetyGate:
     def __init__(
         self,
@@ -77,8 +99,10 @@ class SafetyGate:
         levels: int = 5,
         confirm: Callable[[Command, Verdict], Awaitable[bool]] | None = None,
         live: bool = False,
+        control_at: Callable[[Command, Frame], str] | None = None,
     ):
         self.decider = decider
+        self.control_at = control_at  # name of the control a click lands on
         self.fallback = LocalDecider()
         self.threshold = threshold
         self.timeout_s = timeout_s
@@ -147,8 +171,22 @@ class SafetyGate:
                 v = Verdict("allow", "", score, ms, backend)
         return v or Verdict("allow")
 
+    async def _name_check(self, cmd: Command, v: Verdict, frame: Frame | None) -> Verdict:
+        """"click 412 300" says nothing about what it does. The control there does.
+        Asked last, because the command before this one may have put it there."""
+        if v.action == "allow" and cmd.verb in {"click", "double"}:
+            name = cmd.control
+            if not name and self.control_at is not None and frame is not None:
+                try:
+                    name = await asyncio.to_thread(self.control_at, cmd, frame)
+                except Exception:
+                    name = ""
+            if name and risky_control(name):
+                v.action, v.reason = "confirm", "this may not be undoable"
+        return v
+
     async def check(self, cmd: Command, frame: Frame | None = None, context: str = "") -> Verdict:
-        return await self.finalize(cmd, await self.assess(cmd, frame, context))
+        return await self.finalize(cmd, await self.assess(cmd, frame, context), frame)
 
     def ordered_verdict(self, cmd: Command, v: Verdict) -> Verdict:
         # Assessments run concurrently. Only here do we know what ran before this line.
@@ -158,9 +196,9 @@ class SafetyGate:
             return Verdict("confirm", "held input: " + ", ".join(sorted(self.held)) if self.held else "hold mouse")
         return v
 
-    async def finalize(self, cmd: Command, v: Verdict) -> Verdict:
+    async def finalize(self, cmd: Command, v: Verdict, frame: Frame | None = None) -> Verdict:
         """Ask the user for confirmation in command order."""
-        v = self.ordered_verdict(cmd, v)
+        v = await self._name_check(cmd, self.ordered_verdict(cmd, v), frame)
         if v.action == "confirm" and self.live:
             ok = False
             if self.confirm is not None:

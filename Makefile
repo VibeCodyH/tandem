@@ -1,11 +1,9 @@
-PYTHON ?= .venv/bin/python
 TANDEM ?= .venv/bin/tandem
 
 .PHONY: install app voice doctor demo bench test link
 
 install:
-	uv venv --python /usr/bin/python3 --system-site-packages .venv
-	uv pip install --python $(PYTHON) -e ".[dev]"
+	./install.sh
 
 app:
 	$(TANDEM) app
@@ -26,6 +24,7 @@ test:
 	.venv/bin/pytest
 
 link:
+	@test -x .venv/bin/tandem || { echo "Tandem is not installed yet. Run ./install.sh"; exit 1; }
 	mkdir -p ~/.local/bin
 	ln -sf "$(CURDIR)/.venv/bin/tandem" ~/.local/bin/tandem
 	ln -sf "$(CURDIR)/.venv/bin/tandem-app" ~/.local/bin/tandem-app

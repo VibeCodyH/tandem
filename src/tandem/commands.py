@@ -9,6 +9,8 @@ One command per line; a line is executed as soon as its newline arrives.
     inspect X Y W H     say "short spoken reply"                done "summary"
     task add "..." | task activate ID | task done ID | note "..."
     point "Click the Apply button"   (hand one mouse step to the pointer lane)
+    click #7 | double #7 | move #7 | scroll #7 DX DY | drag #7 #9 | type #7 "text"
+                         (a control from this turn's numbered list, see brain/controls.py)
 
 Coordinates are screenshot pixels. The parser is lenient with what models
 actually write: bullets, numbering, backticks, code fences, commas between
@@ -51,6 +53,10 @@ class Command:
     # The line as the model wrote it, when `raw` was rewritten (coordinates
     # converted from the model's grid). Shown back to that model.
     source: str | None = None
+    # The numbered controls this points at (drag has two points; None = plain
+    # coordinates), and the name of the one it presses.
+    on: tuple[int | None, ...] = ()
+    control: str = ""
 
     def summary(self) -> str:
         return self.raw
@@ -58,6 +64,25 @@ class Command:
     @property
     def as_written(self) -> str:
         return self.source or self.raw
+
+
+@dataclass(frozen=True)
+class Spot:
+    """A numbered control, in screenshot pixels."""
+
+    x: int
+    y: int
+    role: str = ""
+    name: str = ""
+    is_field: bool = False  # text can be typed into it
+    read_only: bool = False
+    ticked: bool | None = None  # None: not something that can be ticked
+    focused: bool = False
+    empty: bool = False
+
+    @property
+    def label(self) -> str:
+        return f'{self.role or "control"} "{self.name}"'
 
 
 @dataclass
@@ -99,6 +124,21 @@ def _clean(line: str) -> str:
     # click(10, 20) / click 10,20 -> click 10 20
     s = re.sub(r"^([A-Za-z_]+)\((.*)\)\s*;?$", r"\1 \2", s)
     return s
+
+
+def _click_options(words: str, spot: "Spot") -> str | None:
+    """The real options in what follows `click #7`. Small models copy the whole
+    list line (`click #7 "Save" at 640,312`), and the number already says it
+    all. None when a word is neither an option nor part of that line."""
+    tokens = [t for t in re.split(r"[\s,:;]+", words.lower()) if t]
+    options = [t for t in tokens if re.fullmatch(r"left|right|middle|x[1-3]", t)]
+    label = set(re.findall(r"\w+", spot.label.lower()))
+    extra = [t for t in tokens if t not in options]
+    if any(t != "at" and t not in label and not re.fullmatch(_NUM, t) for t in extra):
+        return None
+    if extra:  # `click #7 right arrow` names the "Right arrow" button
+        options = [t for t in options if t not in label]
+    return " ".join(options)
 
 
 def _nums(tokens: list[str], n: int) -> list[int] | None:
@@ -175,7 +215,7 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         button = "right" if verb_raw in {"rightclick", "right_click"} else "left"
         count = 1
         for t in tokens[2:]:
-            tl = t.lower()
+            tl = t.lower().strip("[]")
             if tl in {"left", "right", "middle"}:
                 button = tl
             elif re.fullmatch(r"x[1-3]", tl):
@@ -336,6 +376,8 @@ class LineParser:
     in_think: bool = False
     prose: list[str] = field(default_factory=list)
     space: str = PIXELS
+    controls: dict[int, Spot] = field(default_factory=dict)  # what `#7` means this turn
+    clicked: int | None = None  # the control the last click landed on
 
     def __post_init__(self) -> None:
         if self.space not in COORDINATE_SPACES:
@@ -390,6 +432,9 @@ class LineParser:
             if not rest or re.fullmatch(r"[A-Za-z0-9_-]+", rest) and rest.lower() not in VERBS:
                 return []
             line = rest
+        numbered = self._numbered(line)
+        if numbered is not None:
+            return numbered
         if self.space == NORM1000:
             # Validate on the grid (0..1000 inclusive), then convert.
             p = parse_line(line, width=GRID + 1, height=GRID + 1, index=self.count)
@@ -397,12 +442,125 @@ class LineParser:
                 p = grid_to_frame(p, self.width, self.height)
         else:
             p = parse_line(line, width=self.width, height=self.height, index=self.count)
+        if isinstance(p, Command) and p.verb in {"click", "double", "move"}:
+            self._recognize(p)
         if p is None:
             if stripped:
                 self.prose.append(stripped)
             return []
-        self.count += 1
-        return [p]
+        return self._emit(p)
+
+
+    def _recognize(self, cmd: Command) -> None:
+        """Models often copy a control's place from the list instead of its
+        number. They mean the control, so it gets the same care."""
+        for n, spot in self.controls.items():
+            x, y = spot.x, spot.y
+            if self.space == NORM1000:
+                x, y = (grid_to_px(round(v * GRID / size), size) for v, size in ((x, self.width), (y, self.height)))
+            if (cmd.args["x"], cmd.args["y"]) == (x, y):
+                cmd.args["x"], cmd.args["y"] = spot.x, spot.y
+                cmd.on, cmd.control = (n,), spot.name
+                cmd.source = cmd.as_written
+                return
+
+    def _numbered(self, line: str) -> list[Parsed] | None:
+        """`click #7` and friends. None when the line names no control."""
+        s = _clean(line)
+        m = re.match(r"([A-Za-z_]+)\s*(#\d.*)$", s, re.S)
+        verb = m and VERB_ALIASES.get(m.group(1).lower(), m.group(1).lower())
+        if verb == "press":
+            verb = "click"
+        if verb not in {"click", "double", "move", "scroll", "drag", "type"}:
+            return self._numbered_drag(s) if re.match(r"drag\b.*#\d", s, re.I) else None
+        text = None
+        rest = m.group(2)
+        if verb == "type":
+            t = re.match(r"(#\d+)[\s,:]*([\"'].*)$", rest, re.S)
+            if t is None:
+                return None  # `type #1 fan` types that text
+            rest, text = t.groups()
+        elif verb == "drag":
+            return self._numbered_drag(s)
+        # A name written after the number is only a reminder: click #7 [button "Save"]
+        rest = re.sub(r"\[(left|right|middle|x[1-3])\]", r"\1", rest, flags=re.I)
+        rest = re.sub(r"\s*(\[.*\]|\".*\"|\(.*\))\s*", " ", rest).strip()
+        number, _, options = rest.partition(" ")
+        n = int(re.match(r"#(\d+)", number).group(1)[:9])
+        spot = self.controls.get(n)
+        if spot is None:
+            return self._emit(Rejected(s, self._unknown(n)))
+        if verb == "click":
+            options = _click_options(options, spot)
+            if options is None:
+                return self._emit(Rejected(s, f"write only: click #{n}"))
+        head = "click" if m.group(1).lower() == "press" else m.group(1).lower()  # keeps "rightclick"
+        cmd = parse_line(f"{head} {spot.x} {spot.y} {options}", width=self.width, height=self.height)
+        if text is not None and spot.read_only:
+            return self._emit(Rejected(s, f"#{n} cannot be typed in: click it and choose"))
+        if text is not None:
+            typed = parse_line(f"type {text}")
+            if not isinstance(typed, Command):
+                return self._emit(typed or Rejected(s, 'type #N needs "text"'))
+            cmd = parse_line(f"click {spot.x} {spot.y}", width=self.width, height=self.height)
+        if not isinstance(cmd, Command):
+            return self._emit(Rejected(s, cmd.reason if cmd else f"cannot read {options!r}"))
+        cmd.raw = format_command(cmd)
+        cmd.source = f"{head if text is None else 'click'} #{n} [{spot.label}]" + (f" {options}" if options else "")
+        cmd.on, cmd.control = (n,), spot.name
+        if text is None:
+            return self._emit(cmd)
+        # A click in a filled field puts the caret in the middle of what is there.
+        end = [parse_line("press end")] if spot.is_field else []
+        return self._emit(cmd, *end, typed)
+
+    def _numbered_drag(self, s: str) -> list[Parsed]:
+        tokens = [t for t in re.split(r"[\s,]+", re.sub(r"\[[^\]]*\]", " ", s))[1:] if t and t.lower() != "to"]
+        points: list[tuple[int, int]] = []
+        on: list[int | None] = []
+        while tokens and len(points) < 2:
+            m = re.fullmatch(r"#(\d{1,9})", tokens[0])
+            if m:
+                spot = self.controls.get(int(m.group(1)))
+                if spot is None:
+                    return self._emit(Rejected(s, self._unknown(int(m.group(1)))))
+                points.append((spot.x, spot.y))
+                on.append(int(m.group(1)))
+                tokens = tokens[1:]
+                continue
+            xy = _nums(tokens, 2)
+            if xy is None:
+                break
+            if self.space == NORM1000:
+                if not all(0 <= v <= GRID for v in xy):
+                    return self._emit(Rejected(s, "drag point outside screenshot"))
+                xy = [grid_to_px(xy[0], self.width), grid_to_px(xy[1], self.height)]
+            points.append((xy[0], xy[1]))
+            on.append(None)
+            tokens = tokens[2:]
+        if len(points) < 2 or tokens:
+            return self._emit(Rejected(s, "drag needs two places: #A #B, or #A X Y"))
+        (x1, y1), (x2, y2) = points
+        cmd = parse_line(f"drag {x1} {y1} {x2} {y2}", width=self.width, height=self.height)
+        if isinstance(cmd, Command):
+            cmd.source, cmd.on = s, tuple(on)
+            return self._emit(cmd)
+        return self._emit(Rejected(s, cmd.reason))
+
+    def _unknown(self, n: int) -> str:
+        return f"no control #{n} in this turn's list" if self.controls else "there is no list of controls this turn; use X Y"
+
+    def _emit(self, *parsed: Parsed) -> list[Parsed]:
+        out = list(parsed)
+        for i, p in enumerate(out):
+            if isinstance(p, Command):
+                if p.verb == "type" and self.clicked is not None and self.controls[self.clicked].read_only:
+                    p = out[i] = Rejected(p.raw, f"#{self.clicked} cannot be typed in: click it and choose")
+                elif p.verb in {"click", "double", "drag", "key"}:
+                    self.clicked = p.on[0] if p.on and p.verb in {"click", "double"} else None
+            p.index = self.count
+            self.count += 1
+        return out
 
 
 def parse_all(text: str, *, width: int | None = None, height: int | None = None, space: str = PIXELS) -> list[Parsed]:

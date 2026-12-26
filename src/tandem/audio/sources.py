@@ -9,6 +9,7 @@ import math
 import shutil
 import subprocess
 import sys
+import time
 import wave
 from pathlib import Path
 from typing import AsyncIterator
@@ -226,8 +227,6 @@ class AudioStreamPlayer:
 
     @property
     def is_playing(self) -> bool:
-        import time
-
         return time.monotonic() < self._playing_until
 
     def start(self) -> "AudioStreamPlayer":
@@ -236,8 +235,6 @@ class AudioStreamPlayer:
         return self
 
     def write(self, pcm: bytes) -> None:
-        import time
-
         if not pcm:
             return
         dur = len(pcm) / float(self.rate * 2)
@@ -252,6 +249,14 @@ class AudioStreamPlayer:
                 self._q.get_nowait()
             except asyncio.QueueEmpty:
                 break
+
+    def hush(self) -> None:
+        """Go quiet now, including the second or so that is already on its way out."""
+        self.clear()
+        proc, self._proc = self._proc, None
+        if proc is not None and proc.returncode is None:
+            proc.terminate()
+        self._playing_until = min(self._playing_until, time.monotonic() + self.echo_tail_s)
 
     async def _spawn(self) -> asyncio.subprocess.Process | None:
         cmd = _linux_play_cmd(self.rate)
@@ -313,12 +318,55 @@ class AudioStreamPlayer:
         self._playing_until = 0.0
 
 
-def speak_text(text: str) -> None:
-    """Best-effort non-blocking local TTS for short agent replies."""
-    clean = (text or "").strip()
-    if not clean:
-        return
-    if shutil.which("spd-say"):
-        subprocess.Popen(["spd-say", clean], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    elif shutil.which("espeak-ng"):
-        subprocess.Popen(["espeak-ng", "-s", "175", clean], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+class Speaker:
+    """Local text to speech that knows when it is still talking, so the
+    microphone can ignore Tandem's own voice."""
+
+    TAIL_S = 0.35  # room echo after the last word
+
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen | None = None
+        self._quiet_at = 0.0
+        self.text = ""  # what it is saying, or said last
+
+    @staticmethod
+    def command(text: str) -> list[str] | None:
+        if sys.platform == "darwin":
+            return ["say", "--", text]
+        if shutil.which("spd-say"):
+            return ["spd-say", "--wait", "--", text]
+        if shutil.which("espeak-ng"):
+            return ["espeak-ng", "-s", "175", "--", text]
+        return None
+
+    def say(self, text: str) -> None:
+        clean = (text or "").strip()
+        cmd = self.command(clean) if clean else None
+        if cmd is None:
+            return
+        self.stop()
+        self.text = clean
+        try:
+            self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            self._proc = None
+
+    @property
+    def speaking(self) -> bool:
+        now = time.monotonic()
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                self._quiet_at = now + self.TAIL_S
+                return True
+            self._proc = None
+        return now < self._quiet_at
+
+    def stop(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            if self._proc.args[0] == "spd-say":
+                # Ending the client does not silence the service that speaks for it.
+                try:
+                    subprocess.Popen(["spd-say", "-S"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except OSError:
+                    pass
+            self._proc.terminate()

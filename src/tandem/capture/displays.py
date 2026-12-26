@@ -8,7 +8,22 @@ import shutil
 import subprocess
 import sys
 
+from dataclasses import dataclass
+
 from ..types import DisplayGeometry
+
+
+@dataclass
+class WindowInfo:
+    """A window as the compositor sees it, in global pointer units."""
+
+    pid: int
+    title: str
+    app: str
+    x: float
+    y: float
+    w: float
+    h: float
 
 
 def _run_text(cmd: list[str], timeout: float = 2.0) -> str | None:
@@ -24,11 +39,14 @@ def _list_displays_darwin() -> list[DisplayGeometry]:
     import Quartz as Q  # noqa: N813
 
     err, ids, count = Q.CGGetActiveDisplayList(16, None, None)
-    if err:
-        return []
+    if err or not count:
+        err, ids, count = Q.CGGetOnlineDisplayList(16, None, None)
     main = Q.CGMainDisplayID()
+    dids = list(ids)[:count] if (not err and count) else ([main] if main else [])
+    if not dids:
+        return []
     out = []
-    for did in list(ids)[:count]:
+    for did in dids:
         b = Q.CGDisplayBounds(did)
         mode = Q.CGDisplayCopyDisplayMode(did)
         scale = 1.0
@@ -54,6 +72,75 @@ def _cursor_position_darwin() -> tuple[float, float]:
 
     p = Q.CGEventGetLocation(Q.CGEventCreate(None))
     return float(p.x), float(p.y)
+
+
+def _active_window_darwin() -> WindowInfo | None:
+    """Focused macOS window via NSWorkspace + AXUIElement (fallback CGWindowList)."""
+    try:
+        from AppKit import NSWorkspace
+    except Exception:
+        return None
+    app = NSWorkspace.sharedWorkspace().frontmostApplication()
+    if app is None:
+        return None
+    pid = int(app.processIdentifier())
+    app_name = str(app.localizedName() or "").strip()
+    if app_name.lower() == "tandem":
+        return None
+
+    # 1. Try AXFocusedWindow / AXMainWindow (accurate title + bounds).
+    try:
+        import ApplicationServices as AS
+
+        app_elem = AS.AXUIElementCreateApplication(pid)
+        for key in ("AXFocusedWindow", "AXMainWindow"):
+            err, w = AS.AXUIElementCopyAttributeValue(app_elem, key, None)
+            if err != 0 or w is None:
+                continue
+            _, title = AS.AXUIElementCopyAttributeValue(w, "AXTitle", None)
+            _, pos = AS.AXUIElementCopyAttributeValue(w, "AXPosition", None)
+            _, size = AS.AXUIElementCopyAttributeValue(w, "AXSize", None)
+            if pos is not None and size is not None:
+                ok_p, p = AS.AXValueGetValue(pos, AS.kAXValueCGPointType, None)
+                ok_s, s = AS.AXValueGetValue(size, AS.kAXValueCGSizeType, None)
+                if ok_p and ok_s and s.width > 0 and s.height > 0:
+                    return WindowInfo(
+                        pid=pid,
+                        title=str(title or app_name).strip(),
+                        app=app_name,
+                        x=float(p.x),
+                        y=float(p.y),
+                        w=float(s.width),
+                        h=float(s.height),
+                    )
+    except Exception:
+        pass
+
+    # 2. Fallback: Quartz window list (works even before Accessibility is granted).
+    try:
+        import Quartz as Q  # noqa: N813
+
+        opts = Q.kCGWindowListOptionOnScreenOnly | Q.kCGWindowListExcludeDesktopElements
+        for info in Q.CGWindowListCopyWindowInfo(opts, Q.kCGNullWindowID) or []:
+            if int(info.get("kCGWindowOwnerPID", -1)) != pid or int(info.get("kCGWindowLayer", 1)) != 0:
+                continue
+            b = info.get("kCGWindowBounds") or {}
+            w, h = float(b.get("Width", 0)), float(b.get("Height", 0))
+            if w <= 0 or h <= 0:
+                continue
+            title = str(info.get("kCGWindowName") or app_name).strip()
+            return WindowInfo(
+                pid=pid,
+                title=title,
+                app=app_name,
+                x=float(b.get("X", 0)),
+                y=float(b.get("Y", 0)),
+                w=w,
+                h=h,
+            )
+    except Exception:
+        pass
+    return None
 
 
 # ----------------------------------------------------------------------- Linux
@@ -241,8 +328,9 @@ def _cursor_position_linux() -> tuple[float, float]:
                 return float(d["x"]), float(d["y"])
             except Exception:
                 pass
-    # 2. X11 xdotool
-    if os.environ.get("DISPLAY") and shutil.which("xdotool"):
+    # 2. X11 xdotool. Under Wayland it only knows where the pointer last crossed
+    #    an XWayland window.
+    if os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY") and shutil.which("xdotool"):
         raw = _run_text(["xdotool", "getmouselocation", "--shell"])
         if raw:
             vals: dict[str, float] = {}
@@ -276,6 +364,68 @@ def display_at(x: float, y: float, displays: list[DisplayGeometry] | None = None
         if d.x <= x < d.x + d.width_pt and d.y <= y < d.y + d.height_pt:
             return d
     return None
+
+
+OWN_TITLES = {"Tandem", "Tandem Overlay", "Tandem Settings", "Tandem Help"}
+
+
+def parse_hyprland_window(raw: str) -> WindowInfo | None:
+    c = json.loads(raw)
+    if not isinstance(c, dict) or not c.get("size"):
+        return None
+    return WindowInfo(
+        int(c.get("pid") or 0), str(c.get("title") or ""), str(c.get("class") or c.get("initialClass") or ""),
+        float(c["at"][0]), float(c["at"][1]), float(c["size"][0]), float(c["size"][1]),
+    )
+
+
+def parse_sway_tree(raw: str) -> WindowInfo | None:
+    """The focused window. Its `rect` starts below the title bar once `window_rect` is added."""
+    stack = [json.loads(raw)]
+    while stack:
+        n = stack.pop()
+        if n.get("focused") and n.get("pid"):
+            r, inner = n["rect"], n.get("window_rect") or {}
+            app = n.get("app_id") or (n.get("window_properties") or {}).get("class") or ""
+            return WindowInfo(
+                int(n["pid"]), str(n.get("name") or ""), str(app),
+                float(r["x"] + inner.get("x", 0)), float(r["y"] + inner.get("y", 0)),
+                float(inner.get("width") or r["width"]), float(inner.get("height") or r["height"]),
+            )
+        stack.extend(n.get("nodes", []) + n.get("floating_nodes", []))
+    return None
+
+
+def _x11_window() -> WindowInfo | None:
+    wid = (_run_text(["xdotool", "getactivewindow"]) or "").strip()
+    if not wid:
+        return None
+    geo = dict(line.split("=", 1) for line in (_run_text(["xdotool", "getwindowgeometry", "--shell", wid]) or "").splitlines() if "=" in line)
+    if not {"X", "Y", "WIDTH", "HEIGHT"} <= geo.keys():
+        return None
+    pid = (_run_text(["xdotool", "getwindowpid", wid]) or "").strip()
+    title = (_run_text(["xdotool", "getwindowname", wid]) or "").rstrip("\n")
+    return WindowInfo(
+        int(pid) if pid.isdigit() else 0, title, "",
+        float(geo["X"]), float(geo["Y"]), float(geo["WIDTH"]), float(geo["HEIGHT"]),
+    )
+
+
+def active_window_info() -> WindowInfo | None:
+    """The focused window that is not Tandem's own, or None."""
+    win = None
+    try:
+        if sys.platform == "darwin":
+            win = _active_window_darwin()
+        elif os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+            win = parse_hyprland_window(_run_text(["hyprctl", "-j", "activewindow"], 0.5) or "null")
+        elif os.environ.get("SWAYSOCK") and shutil.which("swaymsg"):
+            win = parse_sway_tree(_run_text(["swaymsg", "-t", "get_tree"], 0.5) or "{}")
+        elif os.environ.get("DISPLAY") and shutil.which("xdotool"):
+            win = _x11_window()
+    except Exception:
+        return None
+    return None if win is None or win.title in OWN_TITLES or win.w <= 0 else win
 
 
 def is_tandem_window_floating() -> bool:
@@ -327,15 +477,26 @@ def move_tandem_window(x: int, y: int) -> bool:
 
 
 def focus_last_window() -> None:
-    """Return focus to the previous non-Tandem window on Hyprland."""
+    """If Tandem's own window has focus, give it back to the previous one (Hyprland).
+
+    When it does not, this must do nothing: "last" would then be some other app,
+    and the next command would land there."""
     if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+        win = parse_hyprland_window(_run_text(["hyprctl", "-j", "activewindow"], 0.5) or "null")
+        if win is None or win.title not in OWN_TITLES:
+            return
         r = _run_text(["hyprctl", "dispatch", "hl.dsp.focus({ last = true })"])
         if not r or r.strip() != "ok":
             _run_text(["hyprctl", "dispatch", "focuscurrentorlast"])
 
 
 def active_window_display(displays: list[DisplayGeometry] | None = None) -> DisplayGeometry | None:
-    """Return the display containing the currently focused non-Tandem window (Hyprland)."""
+    """Return the display containing the currently focused non-Tandem window."""
+    if sys.platform == "darwin":
+        win = active_window_info()
+        if win is None:
+            return None
+        return display_at(win.x + win.w / 2, win.y + win.h / 2, displays or list_displays())
     if not (os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl")):
         return None
     raw = _run_text(["hyprctl", "-j", "activewindow"])

@@ -1,0 +1,87 @@
+# Tandem e2e rig: real X11/Wayland sessions with real app windows.
+# Built by run.sh; run with --network=none, no --device, no --privileged.
+# Fedora lacks python3-mss, so it comes from pip (see below).
+
+# Stage 1: wl-inject, a persistent wlr virtual-pointer client. Stock wlrctl
+# opens one Wayland connection per invocation, so a move and the click
+# after it never share pointer focus and the click is dropped; this holds
+# one connection and runs stdin commands (move/click/scroll) in order.
+FROM docker.io/library/fedora:44 AS wlinject-build
+RUN dnf install -y --setopt=install_weak_deps=False \
+    gcc \
+    wayland-devel \
+    wlr-protocols-devel \
+  && dnf clean all \
+  && rm -rf /var/cache/dnf
+COPY wl-inject.c /build/wl-inject.c
+WORKDIR /build
+RUN wayland-scanner client-header \
+    /usr/share/wlr-protocols/unstable/wlr-virtual-pointer-unstable-v1.xml \
+    wlr-virtual-pointer-client.h \
+  && wayland-scanner private-code \
+    /usr/share/wlr-protocols/unstable/wlr-virtual-pointer-unstable-v1.xml \
+    wlr-virtual-pointer-protocol.c \
+  && cc -O2 -Wall -o wl-inject wl-inject.c wlr-virtual-pointer-protocol.c \
+    -lwayland-client
+
+# Stage 2: the rig itself.
+FROM docker.io/library/fedora:44
+COPY --from=wlinject-build /build/wl-inject /usr/local/bin/wl-inject
+
+# Dnf half: X11 session, Wayland session, all four fixture toolkits,
+# python deps of tandem itself (mcp/anyio included) so the lead's
+# Tandem-on-top tests can `import tandem` inside the rig.
+RUN dnf install -y --setopt=install_weak_deps=False \
+    xorg-x11-server-Xvfb \
+    openbox \
+    xdotool \
+    ImageMagick \
+    dbus-daemon \
+    dbus-tools \
+    at-spi2-core \
+    at-spi2-atk \
+    python3-pyatspi \
+    python3-gobject \
+    python3-cairo \
+    gobject-introspection \
+    gtk3 \
+    gtk4 \
+    adwaita-icon-theme \
+    hicolor-icon-theme \
+    dejavu-sans-fonts \
+    python3-pyside6 \
+    chromium \
+    python3-pytest \
+    python3-evdev \
+    python3-pillow \
+    python3-httpx \
+    python3-websockets \
+    python3-msgpack \
+    python3-anyio \
+    python3-mcp \
+    python3-pip \
+    procps-ng \
+    sway \
+    grim \
+    wtype \
+    wlrctl \
+    iproute \
+  && dnf clean all \
+  && rm -rf /var/cache/dnf
+
+# Pip half: what Fedora 44 does not package.
+RUN pip install --no-cache-dir mss
+
+# X socket dir up front: Xvfb running as non-root cannot create it.
+RUN mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
+
+# sway ships cap_sys_nice=file, which the kernel refuses to honor across
+# the rootless user namespace (exec fails with EPERM); drop it. Headless
+# pixman rendering does not need realtime scheduling.
+RUN setcap -r /usr/sbin/sway
+
+# Non-root user: sway refuses root, and Chromium's sandbox prefers it.
+RUN useradd -m -u 1000 e2e
+USER e2e
+ENV HOME=/home/e2e
+WORKDIR /home/e2e
