@@ -95,6 +95,7 @@ class Controls:
         if win is None:
             return None
         m, args = Mapping.for_frame(frame), dict(cmd.args)
+        resolved_target = None
         for keys, n in zip((("x", "y"), ("x2", "y2")) if "x" in args else (("x1", "y1"), ("x2", "y2")), cmd.on):
             if n is None:
                 continue
@@ -102,7 +103,9 @@ class Controls:
             spot = m.to_shot(*now.center) if now is not None else None
             if spot is None:
                 return None
+            if resolved_target is None:
+                resolved_target = now
             args[keys[0]], args[keys[1]] = spot
-        out = replace(cmd, args=args)
+        out = replace(cmd, args=args, target=resolved_target)
         out.raw = format_command(out)
         return out

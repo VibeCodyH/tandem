@@ -28,6 +28,19 @@ CONFIRM = {
     "yes do it", "yes allow it", "allow it", "approve it",
 }
 CONFIRM_BY_NAME = CONFIRM | {"yes", "yes please", "go ahead", "do it", "allow", "approve", "okay", "ok"}
+CONFIRM_VERB_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("pay", re.compile(r"\b(?:pay|payment|buy|purchase|checkout|order|charge|transfer|wire|donate|withdraw|refund)\b", re.I)),
+    ("delete", re.compile(r"\b(?:delete|remove|erase|trash|wipe|destroy|format|uninstall|drop|discard|permanently)\b", re.I)),
+    ("send", re.compile(r"\b(?:send|post|tweet|publish|broadcast|submit|reply|forward)\b", re.I)),
+)
+CONFIRM_VERB_SYNONYMS: dict[str, set[str]] = {
+    "send": {"send", "send it", "post", "post it", "submit", "submit it", "publish", "publish it"},
+    "pay": {"pay", "pay it", "buy", "buy it", "purchase", "purchase it", "order", "order it", "checkout"},
+    "delete": {"delete", "delete it", "remove", "remove it", "erase", "erase it", "trash", "trash it", "discard", "discard it"},
+}
+_CONFIRM_VERB_PREFIX = re.compile(
+    r"^(?:(?:yes|confirm|yes confirm|yes please|go ahead|ok|okay|approve|allow|do)(?: and)?\s+)+(.+)$"
+)
 NO = {"no", "no thanks", "no stop", "no don't", "don't", "don't do it", "do not", "deny", "reject"}
 WAKE = {"wake up", "tandem wake up", "wake up tandem", "hey tandem", "tandem wake", "start listening"}
 # Words after "go to sleep" are you turning to a person: "go to sleep hey Bob".
@@ -69,6 +82,37 @@ HELP_TOPICS: list[tuple[str, list[str]]] = [
     ("When I ask first", ["confirm", "no"]),
     ("While I am working", ["stop", "Tandem, open my mail instead"]),
 ]
+
+
+def required_confirm_verb(action: str) -> str | None:
+    """Return the high-risk action verb family (`send` | `pay` | `delete`) for a confirmation, if any."""
+    text = clean(action or "")
+    for verb, pat in CONFIRM_VERB_PATTERNS:
+        if pat.search(text):
+            return verb
+    return None
+
+
+def _matches_confirm_verb(said: str, confirm_verb: str | None) -> bool | None:
+    """Check a verb-named approval phrase like `yes, send` or `confirm delete`.
+
+    Returns:
+      - True if the speaker explicitly named a matching verb for `confirm_verb`.
+      - False if the speaker explicitly named a DIFFERENT high-risk verb (mismatch!).
+      - None if the utterance is not a verb-named approval phrase.
+    """
+    if not confirm_verb:
+        return None
+    m = _CONFIRM_VERB_PREFIX.match(said)
+    if not m:
+        return None
+    tail = m.group(1).strip()
+    if tail in CONFIRM_VERB_SYNONYMS.get(confirm_verb, set()):
+        return True
+    for other, syns in CONFIRM_VERB_SYNONYMS.items():
+        if other != confirm_verb and tail in syns:
+            return False
+    return None
 
 
 def clean(text: str) -> str:
@@ -155,7 +199,16 @@ class HandsFree:
                 text = re.sub(rf"(?<!\w){re.escape(heard.strip())}(?!\w)", lambda _m: meant, text, flags=re.I)
         return text
 
-    def route(self, transcript: str, *, busy: bool = False, confirming: bool = False, scrolling: bool = False) -> Intent:
+    def route(
+        self,
+        transcript: str,
+        *,
+        busy: bool = False,
+        confirming: bool = False,
+        scrolling: bool = False,
+        confirm_verb: str | None = None,
+        require_verb: bool = False,
+    ) -> Intent:
         text = self.correct(transcript.strip())
         said = clean(text)
         if not said:
@@ -179,7 +232,9 @@ class HandsFree:
                 return Intent("type", text)
 
         # Only bare hesitation is dropped before consent counts.
-        consents = HESITATION.sub("", said) in CONFIRM
+        no_hesitation = HESITATION.sub("", said)
+        consents = no_hesitation in CONFIRM
+        verb_match = _matches_confirm_verb(no_hesitation, confirm_verb) if confirming else None
         said = FILLER.sub("", said) or said
         name = re.match(rf"^(?:hey |ok |okay )?{NAME}\b\s*", said)
         addressed = name is not None
@@ -188,13 +243,21 @@ class HandsFree:
             text = re.sub(rf"^\W*(?:\w+\W+)*?{NAME}\b[\s,.:!?]*", "", text, count=1, flags=re.I)
             if not said:
                 return Intent("ignore", "just my name")
+            if confirming and verb_match is None:
+                verb_match = _matches_confirm_verb(said, confirm_verb)
 
         if addressed and said == "stopped":  # how "Tandem, stop" sometimes comes out
             said = "stop"
         if said in STOP and not (confirming and said in {"cancel", "cancel that", "cancel it", "never mind", "nevermind"}):
             return Intent("stop")
         if confirming:
+            if verb_match is True:
+                return Intent("yes")
+            if verb_match is False:
+                return Intent("ignore", f'say "yes, {confirm_verb}" or "no"')
             if consents or (addressed and said in CONFIRM_BY_NAME):
+                if require_verb and confirm_verb:
+                    return Intent("ignore", f'say "yes, {confirm_verb}" or "no"')
                 return Intent("yes")
             if said in NO or said in STOP:
                 return Intent("no")
@@ -203,6 +266,8 @@ class HandsFree:
         if said in MIC_OFF:
             return Intent("mic_off")
         if confirming:
+            if require_verb and confirm_verb:
+                return Intent("ignore", f'say "yes, {confirm_verb}" or "no"')
             return Intent("ignore", 'say "confirm" or "no"')
         if scrolling and said in FASTER | SLOWER:
             return Intent("speed", count=1 if said in FASTER else -1)

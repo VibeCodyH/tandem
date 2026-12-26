@@ -10,6 +10,7 @@ from ..brain.loop import Brain
 from ..clock import ActionTiming
 from ..commands import MUTATING, POINTER, Command, parse_line
 from ..safety.gate import SafetyGate
+from ..safety.shield import reveal_hidden_chars
 
 
 def target(cmd, frame):
@@ -70,7 +71,7 @@ class WireGate(SafetyGate):
             60,
             confirm_id=key,
             cmd_id=s.cmd_id,
-            summary=cmd.raw + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
+            summary=reveal_hidden_chars(cmd.raw) + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
             countdown_s=60,
         )
         await s.label("Working")

@@ -6,11 +6,27 @@ in microseconds.
 """
 from __future__ import annotations
 
+from pathlib import Path
 import re
 import unicodedata
 
 _ZERO_WIDTH = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_HIDDEN_CHAR = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 _WS_SEP = re.compile(r"[_\s-]+")
+
+TERMINAL_WINDOW = re.compile(
+    r"(?:terminal|powershell|cmd\.exe|iterm|wezterm|alacritty|kitty|ghostty|"
+    r"konsole|console\s+host|command\s+prompt|gnome-terminal|xterm|\bbash\b|\bzsh\b|\bfish\b)",
+    re.I,
+)
+
+SEND_ON_ENTER_WINDOW = re.compile(
+    r"(?:terminal|powershell|cmd\.exe|iterm|wezterm|alacritty|kitty|ghostty|"
+    r"konsole|console\s+host|command\s+prompt|gnome-terminal|xterm|"
+    r"slack|discord|teams|messages|signal|telegram|whatsapp|element|"
+    r"gmail|outlook|thunderbird|apple\s+mail|proton\s*mail|compose)",
+    re.I,
+)
 
 VAULT_WINDOW = re.compile(
     r"(?:1password|bitwarden|keychain|passwords|keepass|private\s+vault|"
@@ -107,6 +123,39 @@ def is_sensitive_window(window_label: str | None) -> bool:
     if not window_label:
         return False
     return bool(SENSITIVE_WINDOW.search(normalize_for_guard(window_label)))
+
+
+def is_terminal_window(window_label: str | None) -> bool:
+    if not window_label:
+        return False
+    return bool(TERMINAL_WINDOW.search(normalize_for_guard(window_label)))
+
+
+def is_send_on_enter_window(window_label: str | None) -> bool:
+    if not window_label:
+        return False
+    return bool(SEND_ON_ENTER_WINDOW.search(normalize_for_guard(window_label)))
+
+
+def reveal_hidden_chars(text: str) -> str:
+    """Make newlines, tabs, bidi overrides, and control chars visible in prompts."""
+    if not text:
+        return text
+    out = text.replace("\r\n", "↵").replace("\n", "↵").replace("\r", "↵").replace("\t", "⇥")
+    return _HIDDEN_CHAR.sub(lambda m: f"[U+{ord(m.group(0)):04X}]", out)
+
+
+def scrub_home_path(text: str, home: str | None = None) -> str:
+    """Replace the user's home directory prefix with `~` before writing logs."""
+    if not text:
+        return text
+    h = home if home is not None else str(Path.home())
+    if not h or h in {"/", "\\"}:
+        return text
+    out = text.replace(h, "~")
+    if "\\" in h:
+        out = out.replace(h.replace("\\", "/"), "~")
+    return out
 
 
 def blocked_window_reason(window_label: str | None, *, incognito_shield: bool = True) -> str | None:

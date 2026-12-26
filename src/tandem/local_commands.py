@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 
 from .act.events import HeldState, OSEvent, plan_events
 from .act.keys import MODIFIERS, parse_combo
@@ -29,53 +30,61 @@ class LocalCommandResult:
     typed: str = ""  # text put into the focused field, so "scratch that" can take it back
 
 
-_SHORTCUT_PHRASES: dict[str, str] = {
-    "copy": "ctrl+c",
-    "copy that": "ctrl+c",
-    "paste": "ctrl+v",
-    "paste that": "ctrl+v",
-    "cut": "ctrl+x",
-    "undo": "ctrl+z",
-    "undo that": "ctrl+z",
-    "redo that": "ctrl+shift+z",
-    "cut that": "ctrl+x",
-    "redo": "ctrl+shift+z",
-    "select all": "ctrl+a",
-    "save": "ctrl+s",
-    "find": "ctrl+f",
-    "new tab": "ctrl+t",
-    "close tab": "ctrl+w",
-    "reopen tab": "ctrl+shift+t",
-    "next tab": "ctrl+tab",
-    "previous tab": "ctrl+shift+tab",
-    "address bar": "ctrl+l",
-    "refresh": "ctrl+r",
-    "reload": "ctrl+r",
-    "zoom in": "ctrl+=",
-    "zoom out": "ctrl+-",
-    "reset zoom": "ctrl+0",
-    "go back": "alt+left",
-    "back": "alt+left",
-    "go forward": "alt+right",
-    "forward": "alt+right",
-    "switch window": "alt+tab",
-    "next window": "alt+tab",
-    "close window": "alt+f4",
-    "page down": "pagedown",
-    "page up": "pageup",
-    "top of page": "ctrl+home",
-    "bottom of page": "ctrl+end",
-    "enter": "return",
-    "press enter": "return",
-    "escape": "escape",
-    "backspace": "delete",
-    "delete that": "delete",
-    "tab": "tab",
-    "space": "space",
-    "volume up": "volumeup",
-    "volume down": "volumedown",
-    "mute": "mute",
-}
+def shortcut_phrases(platform: str | None = None) -> dict[str, str]:
+    """Return OS-aware everyday shortcut phrases (`cmd+*` on macOS, `ctrl+`/`alt+` elsewhere)."""
+    plat = sys.platform if platform is None else platform
+    mac = plat == "darwin"
+    mod = "cmd" if mac else "ctrl"
+    return {
+        "copy": f"{mod}+c",
+        "copy that": f"{mod}+c",
+        "paste": f"{mod}+v",
+        "paste that": f"{mod}+v",
+        "cut": f"{mod}+x",
+        "cut that": f"{mod}+x",
+        "undo": f"{mod}+z",
+        "undo that": f"{mod}+z",
+        "redo": f"{mod}+shift+z",
+        "redo that": f"{mod}+shift+z",
+        "select all": f"{mod}+a",
+        "save": f"{mod}+s",
+        "find": f"{mod}+f",
+        "new tab": f"{mod}+t",
+        "close tab": f"{mod}+w",
+        "reopen tab": f"{mod}+shift+t",
+        "next tab": "ctrl+tab",
+        "previous tab": "ctrl+shift+tab",
+        "address bar": f"{mod}+l",
+        "refresh": f"{mod}+r",
+        "reload": f"{mod}+r",
+        "zoom in": f"{mod}+=",
+        "zoom out": f"{mod}+-",
+        "reset zoom": f"{mod}+0",
+        "go back": "cmd+[" if mac else "alt+left",
+        "back": "cmd+[" if mac else "alt+left",
+        "go forward": "cmd+]" if mac else "alt+right",
+        "forward": "cmd+]" if mac else "alt+right",
+        "switch window": "cmd+tab" if mac else "alt+tab",
+        "next window": "cmd+tab" if mac else "alt+tab",
+        "close window": "cmd+w" if mac else "alt+f4",
+        "page down": "pagedown",
+        "page up": "pageup",
+        "top of page": "cmd+up" if mac else "ctrl+home",
+        "bottom of page": "cmd+down" if mac else "ctrl+end",
+        "enter": "return",
+        "press enter": "return",
+        "escape": "escape",
+        "backspace": "delete",
+        "delete that": "delete",
+        "tab": "tab",
+        "space": "space",
+        "volume up": "volumeup",
+        "volume down": "volumedown",
+        "mute": "mute",
+    }
+
+
+_SHORTCUT_PHRASES: dict[str, str] = shortcut_phrases()
 
 
 def _clean_utterance(text: str) -> str:
@@ -91,9 +100,11 @@ _SPOKEN_KEYS = {
 }
 
 
-def spoken_combo(said: str) -> tuple[list[str], int] | None:
+def spoken_combo(said: str, *, platform: str | None = None) -> tuple[list[str], int] | None:
     """"control shift t", "ctrl + c", "enter three times" -> (keys, times); None if any word is not a key."""
-    t = clean(said).replace("primary", "ctrl")
+    plat = sys.platform if platform is None else platform
+    primary = "cmd" if plat == "darwin" else "ctrl"
+    t = clean(said).replace("primary", primary)
     times = 1
     m = re.match(r"^(.+?) (\S+ times|twice|once)$", t)
     n = parse_times(m.group(2)) if m else None
@@ -140,7 +151,7 @@ def _post_events(backend, events: list[OSEvent]) -> None:
         backend.post(ev)
 
 
-def try_local_command(text: str, backend, *, dry_run: bool = False) -> LocalCommandResult:
+def try_local_command(text: str, backend, *, dry_run: bool = False, platform: str | None = None) -> LocalCommandResult:
     """Try to handle `text` locally without calling an AI model.
 
     Returns LocalCommandResult(matched=False) if the request should go to the LLM.
@@ -150,14 +161,15 @@ def try_local_command(text: str, backend, *, dry_run: bool = False) -> LocalComm
         return LocalCommandResult(False)
     cleaned = _clean_utterance(raw)
     low = cleaned.lower()
+    shortcuts = shortcut_phrases(platform)
 
     # "scroll down three times", "page down twice"
     m = re.match(r"^(.+?) (twice|\S+ times)$", low)
     times = parse_times(m.group(2)) if m and not low.startswith(("type ", "press ")) else None
-    if times and (low.startswith("scroll ") or m.group(1) in _SHORTCUT_PHRASES or m.group(1).endswith("click")):
+    if times and (low.startswith("scroll ") or m.group(1) in shortcuts or m.group(1).endswith("click")):
         res = LocalCommandResult(False)
         for _ in range(min(times, MAX_REPEAT)):
-            res = try_local_command(m.group(1), backend, dry_run=dry_run)
+            res = try_local_command(m.group(1), backend, dry_run=dry_run, platform=platform)
             if not res.matched or res.error or dry_run:
                 break
         if res.matched and not res.error:
@@ -249,7 +261,7 @@ def try_local_command(text: str, backend, *, dry_run: bool = False) -> LocalComm
     # 8. Direct press command: `press ctrl+l` / `press primary+a`
     m = re.match(r"^press\s+(.+)$", low)
     if m:
-        spoken = spoken_combo(m.group(1))
+        spoken = spoken_combo(m.group(1), platform=platform)
         if spoken:
             keys, times = spoken
             cmd = parse_line(f"press {'+'.join(keys)}")
@@ -262,8 +274,8 @@ def try_local_command(text: str, backend, *, dry_run: bool = False) -> LocalComm
             return LocalCommandResult(True, summary=f"pressed {name}")
 
     # 9. Everyday hands-free phrase shortcuts
-    if low in _SHORTCUT_PHRASES:
-        combo = _SHORTCUT_PHRASES[low]
+    if low in shortcuts:
+        combo = shortcuts[low]
         cmd = parse_line(f"press {combo}")
         evs = plan_events(cmd, None, HeldState())
         if dry_run:

@@ -1,6 +1,7 @@
 """One app, one task store and at most one acting turn at a time."""
 
 import asyncio
+import hmac
 import json
 import math
 import struct
@@ -22,6 +23,7 @@ from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
 
 HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
+OBSERVATION_TTL_S = 30.0
 
 
 class Session:
@@ -64,6 +66,8 @@ class Session:
         self.ax_frame = None  # [w, h] of the frame those rects belong to
         self.guard_refresh = None
         self.guard_stopped = False
+        self._observation: tuple[str, float] | None = None  # (single-use token, minted clock t)
+        self.require_observation_id = False
         self.telemetry = None  # also set by the bench for planner runs
         if getattr(cfg, "log_sessions", False):
             from ..telemetry import Telemetry
@@ -500,6 +504,7 @@ class Session:
 
     async def stop(self, notify=True):
         self.stopping = True
+        self._observation = None
         self.audio.clear()
         if self.live is not None:
             self.live.cancel_tools()
@@ -551,9 +556,12 @@ class Session:
                 if not await self.ring.wait_first():
                     raise ValueError("no screen frame")
                 f = self.ring.newest()
+                obs_id = "obs_" + uuid.uuid4().hex[:16]
+                self._observation = (obs_id, self.clock.now())
                 return dict(
                     jpeg=f.b64(),
                     seq=f.seq,
+                    observation_id=obs_id,
                     label=self.status,
                     mode=self.mode,
                     tasks=await self.call("tasks"),
@@ -575,6 +583,20 @@ class Session:
             case "act":
                 self.idle()
                 self.validate_mode(self.mode)
+                obs_id = args.get("observation_id")
+                if obs_id is not None or self.require_observation_id:
+                    cur = self._observation
+                    self._observation = None
+                    if (
+                        not isinstance(obs_id, str)
+                        or cur is None
+                        or not hmac.compare_digest(cur[0], obs_id)
+                        or (self.clock.now() - cur[1]) > OBSERVATION_TTL_S
+                    ):
+                        raise ValueError("stale or invalid observation_id; call tandem_observe first")
+                else:
+                    # Any screen mutation invalidates earlier observation tokens.
+                    self._observation = None
 
                 async def act():
                     await self.fresh()

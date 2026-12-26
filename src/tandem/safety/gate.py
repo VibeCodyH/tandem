@@ -23,8 +23,15 @@ from ..commands import Command
 from ..decide import base as q
 from ..decide.base import Answer, Decider
 from ..decide.local import LocalDecider
+from ..open_target import validate_open_url
 from ..types import Frame
-from .shield import HIGH_RISK_PATTERN, normalize_for_guard
+from .shield import (
+    HIGH_RISK_PATTERN,
+    is_send_on_enter_window,
+    is_terminal_window,
+    normalize_for_guard,
+    reveal_hidden_chars,
+)
 
 DENY_TEXT = re.compile(
     r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
@@ -117,9 +124,20 @@ class SafetyGate:
         self.live = live
         self.held: set[str] = set()
 
-    def rule_check(self, cmd: Command) -> Verdict | None:
+    @staticmethod
+    def _window_from_context(context: str) -> str | None:
+        m = re.search(r"^Active window:\s*(.+)$", context or "", re.M)
+        return m.group(1).strip() if m else None
+
+    def rule_check(self, cmd: Command, *, window: str | None = None) -> Verdict | None:
+        if cmd.verb == "open":
+            bad = validate_open_url(cmd.args.get("text", ""))
+            if bad:
+                return Verdict("deny", bad)
         if cmd.verb == "type" and DENY_TEXT.search(cmd.args["text"]):
             return Verdict("deny", "dangerous shell text")
+        if cmd.verb == "type" and ("\n" in cmd.args["text"] or "\r" in cmd.args["text"]) and is_terminal_window(window):
+            return Verdict("confirm", "newline executes immediately in terminal")
         if cmd.verb == "drag" or (cmd.verb == "hold" and cmd.args["key"] != "mouse"):
             return Verdict("confirm", "persistent input or drag")
         if cmd.verb == "press":
@@ -131,6 +149,9 @@ class SafetyGate:
                 return Verdict("confirm", "clipboard contents are unknown")
             if any(c <= keys for c in CONFIRM_COMBOS):
                 return Verdict("confirm", f"irreversible key combo {'+'.join(cmd.args['keys'])}")
+            if window and keys in ({"return"}, {"enter"}, {"cmd", "return"}, {"control", "return"}):
+                if is_send_on_enter_window(window):
+                    return Verdict("confirm", "Enter submits or sends in this app")
         return None
 
     def needs_risk_check(self, cmd: Command) -> bool:
@@ -167,7 +188,7 @@ class SafetyGate:
     async def assess(self, cmd: Command, frame: Frame | None = None, context: str = "") -> Verdict:
         """Rules + risk score, no user interaction. Safe to run concurrently for
         several streamed commands so risk latency overlaps model writing."""
-        v = self.rule_check(cmd)
+        v = self.rule_check(cmd, window=self._window_from_context(context))
         if v is not None and v.action == "deny":
             return v
         if v is None and self.needs_risk_check(cmd):
@@ -229,7 +250,8 @@ class SafetyGate:
 
 
 async def terminal_confirm(cmd: Command, verdict: Verdict) -> bool:
-    prompt = f"\n[confirm] {cmd.raw}  ({verdict.reason}). Run it? [y/N] "
+    shown = reveal_hidden_chars(cmd.raw)
+    prompt = f"\n[confirm] {shown}  ({verdict.reason}). Run it? [y/N] "
     try:
         answer = await asyncio.wait_for(asyncio.to_thread(input, prompt), timeout=60)
     except Exception:

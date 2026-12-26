@@ -12,7 +12,7 @@ import sys
 import time
 import wave
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, Callable
 
 CHUNK_MS = 30
 
@@ -186,6 +186,213 @@ def find_linux_aec_source(sources: list[tuple[str, str]] | None = None) -> str |
         if "echo-cancel" in low or "echo_cancel" in low or "aec" in low:
             return src_id
     return None
+
+
+def _linux_sink_inputs_playing(raw: str) -> bool:
+    """True if `pactl list sink-inputs` shows any real, un-muted, un-corked playback stream.
+
+    Skips PipeWire virtual filter-chain nodes (`node.virtual = "true"`, e.g.
+    upmixers, EasyEffects, AEC) and muted/corked streams so they never block
+    hands-free voice confirmation on a quiet desktop.
+    """
+    in_block = False
+    corked = False
+    muted = False
+    virtual = False
+
+    def _active() -> bool:
+        return in_block and not corked and not muted and not virtual
+
+    for line in raw.splitlines():
+        s = line.strip()
+        if s.startswith("Sink Input #"):
+            if _active():
+                return True
+            in_block, corked, muted, virtual = True, False, False, False
+        elif in_block:
+            low = s.lower()
+            if low.startswith("corked:"):
+                corked = low.endswith("yes")
+            elif low.startswith("mute:"):
+                muted = low.endswith("yes")
+            elif 'node.virtual = "true"' in low or "filter-chain" in low or 'media.role = "filter"' in low:
+                virtual = True
+    return _active()
+
+
+def _linux_monitor_audible(threshold_rms: float = 0.008) -> bool | None:
+    """Sample ~50 ms of the default PipeWire/PulseAudio sink monitor to check for real audio energy.
+
+    Returns True if audible, False if silent (e.g. idle browser/Teams stream sending zeros),
+    or None if the monitor could not be read.
+    """
+    if not shutil.which("parec"):
+        return None
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            [
+                "parec",
+                "-d",
+                "@DEFAULT_MONITOR@",
+                "--format=s16le",
+                "--rate=16000",
+                "--channels=1",
+                "--raw",
+                "--latency-msec=40",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        assert proc.stdout is not None
+        import select
+
+        buf = bytearray()
+        deadline = time.monotonic() + 0.25
+        while len(buf) < 1600 and time.monotonic() < deadline:
+            ready, _, _ = select.select([proc.stdout], [], [], max(0.01, deadline - time.monotonic()))
+            if not ready:
+                break
+            chunk = proc.stdout.read1(1600 - len(buf)) if hasattr(proc.stdout, "read1") else proc.stdout.read(1600 - len(buf))
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if len(buf) < 320:
+            return None
+        return pcm_rms(bytes(buf)) >= threshold_rms
+    except Exception:
+        return None
+    finally:
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+
+def _darwin_audio_playing() -> bool:
+    """CoreAudio check: is the default output device running anywhere?"""
+    try:
+        import ctypes
+        import struct
+
+        ca = ctypes.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+
+        class _AudioObjectPropertyAddress(ctypes.Structure):
+            _fields_ = [
+                ("mSelector", ctypes.c_uint32),
+                ("mScope", ctypes.c_uint32),
+                ("mElement", ctypes.c_uint32),
+            ]
+
+        def _fourcc(s: str) -> int:
+            return struct.unpack(">I", s.encode("ascii"))[0]
+
+        ca.AudioObjectGetPropertyData.argtypes = [
+            ctypes.c_uint32,
+            ctypes.POINTER(_AudioObjectPropertyAddress),
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_void_p,
+        ]
+        ca.AudioObjectGetPropertyData.restype = ctypes.c_int32
+
+        dev_id = ctypes.c_uint32(0)
+        size = ctypes.c_uint32(ctypes.sizeof(dev_id))
+        addr = _AudioObjectPropertyAddress(_fourcc("dOut"), _fourcc("glob"), 0)
+        if ca.AudioObjectGetPropertyData(1, ctypes.byref(addr), 0, None, ctypes.byref(size), ctypes.byref(dev_id)) != 0:
+            return False
+        running = ctypes.c_uint32(0)
+        size2 = ctypes.c_uint32(ctypes.sizeof(running))
+        addr2 = _AudioObjectPropertyAddress(_fourcc("gone"), _fourcc("glob"), 0)
+        if ca.AudioObjectGetPropertyData(dev_id.value, ctypes.byref(addr2), 0, None, ctypes.byref(size2), ctypes.byref(running)) != 0:
+            return False
+        return bool(running.value)
+    except Exception:
+        return False
+
+
+def system_audio_playing() -> bool:
+    """Best-effort OS check: is audio currently playing on the system speakers?
+
+    Used by `QuietWatch` to prevent videos/podcasts/calls on speakers from
+    spoofing hands-free voice confirmation. Always fails soft to False.
+    """
+    if sys.platform == "darwin":
+        return _darwin_audio_playing()
+    if sys.platform == "win32":
+        return False
+    if shutil.which("pactl"):
+        try:
+            r = subprocess.run(["pactl", "list", "sink-inputs"], capture_output=True, text=True, timeout=0.35, check=False)
+            if r.returncode == 0:
+                if not _linux_sink_inputs_playing(r.stdout):
+                    return False
+                audible = _linux_monitor_audible()
+                return True if audible is None else audible
+        except Exception:
+            pass
+    try:
+        for p in Path("/proc/asound").glob("card*/pcm*p/sub*/status"):
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            if "state: RUNNING" in txt:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+class QuietWatch:
+    """Polls system audio playback during open confirmations so speaker audio
+    cannot spoof voice approvals (inspired by Versailles' QuietWatch)."""
+
+    def __init__(
+        self,
+        probe: Callable[[], bool] = system_audio_playing,
+        *,
+        poll_s: float = 0.15,
+        hold_s: float = 1.5,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.probe = probe
+        self.poll_s = poll_s
+        self.hold_s = hold_s
+        self.clock = clock
+        self.last_audible_t: float | None = None
+
+    def reset(self) -> None:
+        self.last_audible_t = None
+
+    def record(self, playing: bool, now: float | None = None) -> None:
+        if playing:
+            self.last_audible_t = self.clock() if now is None else now
+
+    def is_quiet(self, now: float | None = None) -> bool:
+        if self.last_audible_t is None:
+            return True
+        t = self.clock() if now is None else now
+        return (t - self.last_audible_t) >= self.hold_s
+
+    async def watch(self, stop: asyncio.Event, *, ignore: Callable[[], bool] | None = None) -> None:
+        """Poll `probe()` every `poll_s` until `stop` is set, ignoring ticks while `ignore()` is True."""
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=self.poll_s)
+                break
+            except TimeoutError:
+                pass
+            if ignore is not None and ignore():
+                continue
+            try:
+                playing = await asyncio.to_thread(self.probe)
+            except Exception:
+                playing = False
+            self.record(bool(playing))
 
 
 async def play_pcm(pcm: bytes, rate: int = 24000) -> None:

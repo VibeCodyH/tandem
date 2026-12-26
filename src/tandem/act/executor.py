@@ -11,11 +11,13 @@ from ..commands import Command
 from ..open_target import CannotOpen
 from ..safety.killswitch import KillSwitch
 from ..types import Frame
+from . import ax
 from .events import HeldState, OSEvent, plan_events, release_all
 from .mapping import Mapping
 from .win32 import InputError
 
 INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait", "open"}
+_FIELD_ROLES = {"text", "entry", "password text", "spin button", "combo box"}
 
 
 @dataclass
@@ -24,15 +26,27 @@ class ExecResult:
     events: list[OSEvent] = field(default_factory=list)
     posted_t: float | None = None  # session time the last OS event was posted
     injected: bool = False
+    ax_used: bool = False  # True when executed directly via Accessibility without moving the pointer
     error: str | None = None
 
 
 class Executor:
-    def __init__(self, backend, clock: SessionClock, killswitch: KillSwitch | None = None, live: bool = False):
+    def __init__(
+        self,
+        backend,
+        clock: SessionClock,
+        killswitch: KillSwitch | None = None,
+        live: bool = False,
+        *,
+        background: bool = False,
+        prefer_ax: bool = False,
+    ):
         self.backend = backend
         self.clock = clock
         self.killswitch = killswitch or KillSwitch()
         self.live = live
+        self.background = background
+        self.prefer_ax = prefer_ax
         self.held = HeldState()
         self.aim: Callable[[float, float], tuple[float, float]] | None = None  # corrects near misses
         self.user_took_over: Callable[[], bool] = lambda: False
@@ -42,18 +56,75 @@ class Executor:
             return "stopped by kill switch"
         return "stopped: you took over" if self.user_took_over() else None
 
+    @staticmethod
+    def _try_ax_click(cmd: Command, frame: Frame | None) -> bool:
+        """Activate a single left-click directly via Accessibility without moving the pointer."""
+        if cmd.verb != "click":
+            return False
+        if cmd.args.get("button", "left") != "left" or int(cmd.args.get("count", 1)) != 1:
+            return False
+        candidates: list[object] = []
+        if getattr(cmd, "target", None) is not None:
+            candidates.append(cmd.target)
+        elif frame is not None and frame.display is not None and "x" in cmd.args and "y" in cmd.args:
+            try:
+                gx, gy = Mapping.for_frame(frame).to_global(cmd.args["x"], cmd.args["y"])
+                candidates.extend(ax.element_chain(gx, gy, depth=2))
+            except Exception:
+                pass
+        for el in candidates:
+            role = str(getattr(el, "role", "") or "").lower().removeprefix("ax")
+            if role in _FIELD_ROLES or role in {"textfield", "textarea", "searchfield", "securetextfield"}:
+                if ax.focus(el) or ax.press(el):
+                    return True
+            else:
+                if ax.press(el):
+                    return True
+        return False
+
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         res = ExecResult(cmd)
         if cmd.verb not in INPUT_VERBS:
             res.posted_t = self.clock.now()
             return res
+        if self.live and (self.background or self.prefer_ax):
+            if cmd.verb == "click" and cmd.args.get("button", "left") == "left" and int(cmd.args.get("count", 1)) == 1:
+                if self._stopped():
+                    res.error = self._stopped()
+                    res.posted_t = self.clock.now()
+                    return res
+                if await asyncio.to_thread(self._try_ax_click, cmd, frame):
+                    res.ax_used = True
+                    res.injected = True
+                    res.posted_t = self.clock.now()
+                    return res
+                if self.background:
+                    res.error = "cannot click here without moving the pointer; switch to Drive mode to move the mouse"
+                    res.posted_t = self.clock.now()
+                    return res
+            elif self.background and cmd.verb in {"move", "click", "double", "drag"}:
+                res.error = f"background mode keeps the pointer yours (cannot run {cmd.verb}; switch to Drive mode)"
+                res.posted_t = self.clock.now()
+                return res
+            elif self.background and cmd.verb == "scroll":
+                if getattr(cmd, "target", None) is not None and await asyncio.to_thread(ax.scroll_to, cmd.target):
+                    res.ax_used = True
+                    res.injected = True
+                    res.posted_t = self.clock.now()
+                    return res
+                res.error = "background mode keeps the pointer yours (cannot scroll without an accessibility target)"
+                res.posted_t = self.clock.now()
+                return res
+            elif self.background and cmd.verb == "type" and getattr(cmd, "target", None) is not None:
+                # Focus via AX without moving the pointer before typing (or set_value if non-password).
+                await asyncio.to_thread(ax.focus, cmd.target)
         try:
             mapping = Mapping.for_frame(frame) if frame is not None else None
             res.events = plan_events(cmd, mapping, deepcopy(self.held))
         except Exception as exc:
             res.error = str(exc)
             return res
-        if self.aim is not None and cmd.verb in {"click", "double"} and not cmd.on:
+        if self.aim is not None and not self.background and cmd.verb in {"click", "double"} and not cmd.on:
             await self._correct(res.events)
         try:
             await self._post_events(res)

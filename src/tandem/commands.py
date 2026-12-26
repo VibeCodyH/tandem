@@ -57,6 +57,7 @@ class Command:
     # coordinates), and the name of the one it presses.
     on: tuple[int | None, ...] = ()
     control: str = ""
+    target: Any = field(default=None, repr=False, compare=False)
 
     def summary(self) -> str:
         return self.raw

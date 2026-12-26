@@ -18,6 +18,7 @@ from typing import Callable, TextIO, Protocol
 from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult
 from ..act.mapping import Mapping
+from ..capture.redact import point_in_rects
 from ..clock import ActionTiming, SessionClock
 from ..commands import MUTATING, NORM1000, Command, LineParser, Rejected, coordinate_space, parse_line
 from ..decide import base as dq
@@ -398,6 +399,29 @@ class Brain:
                 self._finish_timing(timing)
                 return
             cmd = placed
+        # Refuse pointer actions whose coordinates fall inside a redacted/excluded window.
+        excluded_rects = frame.meta.get("excluded_rects") or [] if frame is not None else []
+        if excluded_rects and frame.display is not None and cmd.verb in {"click", "double", "move", "drag", "scroll"}:
+            m = Mapping.for_frame(frame)
+            pts: list[tuple[float, float]] = []
+            if "x" in cmd.args and "y" in cmd.args:
+                pts.append(m.to_global(cmd.args["x"], cmd.args["y"]))
+            if "x1" in cmd.args and "y1" in cmd.args:
+                pts.append(m.to_global(cmd.args["x1"], cmd.args["y1"]))
+            if "x2" in cmd.args and "y2" in cmd.args:
+                pts.append(m.to_global(cmd.args["x2"], cmd.args["y2"]))
+            if any(point_in_rects(gx, gy, excluded_rects) for gx, gy in pts):
+                reason = "target falls inside a private / excluded window"
+                timing.dispatched_t = self.clock.now()
+                timing.extra["verdict"] = "deny"
+                timing.extra["error"] = "excluded_rect"
+                self._lost_place = f"{cmd.as_written} targeted an excluded window"
+                self.confirmed.append(f"{cmd.as_written} (denied: {reason})")
+                self.feedback.append(f"{cmd.as_written} was blocked because it lies inside an excluded/private window.")
+                self.print(f"  DENIED {cmd.raw}: {reason}")
+                self._log("excluded_rect_blocked", command=cmd.raw, pts=pts)
+                self._finish_timing(timing)
+                return
         res = await self.executor.execute(cmd, frame)
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
         if cmd.verb in MUTATING | {"move"}:
@@ -690,6 +714,12 @@ class Brain:
         cursor_px = self._cursor_px(frame)
         self._turn_window = self._read_active_window()
         self._turn_focus_changed = False
+        fail_closed = frame.meta.get("redaction_fail_closed")
+        if fail_closed:
+            self._shield_blocked = str(fail_closed)
+            self.print(f"SHIELD: paused — fail-closed redaction ({fail_closed})")
+            self._log("shield_blocked", turn=turn, reason=str(fail_closed), window=self._turn_window)
+            return 0, True
         shield_reason = blocked_window_reason(self._turn_window, incognito_shield=self.cfg.incognito_shield)
         if shield_reason:
             self._shield_blocked = shield_reason

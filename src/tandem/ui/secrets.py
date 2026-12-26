@@ -165,12 +165,15 @@ def default_ui_prefs() -> dict[str, Any]:
         "live_provider": "openai-realtime:gpt-realtime-2.1" if os.environ.get("OPENAI_API_KEY") else "gemini-live:gemini-4-live",
         "decider": "local",
         "stt": "auto",
-        "mode": "dry-run",  # "dry-run" | "drive"
+        "mode": "dry-run",  # "dry-run" | "background" | "drive"
         "display": 0,  # 0 = the one with the active window (sharpest picture), -1 = all combined, 1..N = specific display
         "speak_replies": False,
         "continuous_voice": True,
         "end_silence_ms": 900,  # pause that ends a sentence; raise it for slower or halting speech
         "confirm_timeout_s": 60,
+        "pointer_takeover": "normal",  # "normal" | "assistive" | "controller" | "keys_only"
+        "quiet_watch": True,  # block voice confirm while speakers are playing external audio
+        "strict_verb_confirm": False,  # require "yes, send" / "yes, delete" / "yes, pay" for high-risk actions
         "start_asleep": False,  # start at login, listening only for "wake up"
         "reduced_motion": False,
         "large_ui": False,

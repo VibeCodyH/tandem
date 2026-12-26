@@ -634,6 +634,167 @@ def active_window_info() -> WindowInfo | None:
     return None if win is None or win.title in OWN_TITLES or win.w <= 0 else win
 
 
+def _visible_windows_darwin() -> list[WindowInfo]:
+    try:
+        import Quartz as Q  # noqa: N813
+
+        opts = Q.kCGWindowListOptionOnScreenOnly | Q.kCGWindowListExcludeDesktopElements
+        out: list[WindowInfo] = []
+        own_pid = os.getpid()
+        for info in Q.CGWindowListCopyWindowInfo(opts, Q.kCGNullWindowID) or []:
+            if int(info.get("kCGWindowLayer", 1)) != 0:
+                continue
+            pid = int(info.get("kCGWindowOwnerPID", 0))
+            if pid == own_pid:
+                continue
+            app = str(info.get("kCGWindowOwnerName") or "").strip()
+            title = str(info.get("kCGWindowName") or "").strip()
+            if app.lower() == "tandem" or title in OWN_TITLES:
+                continue
+            b = info.get("kCGWindowBounds") or {}
+            w, h = float(b.get("Width", 0)), float(b.get("Height", 0))
+            if w <= 0 or h <= 0:
+                continue
+            out.append(WindowInfo(pid, title or app, app, float(b.get("X", 0)), float(b.get("Y", 0)), w, h))
+        return out
+    except Exception:
+        return []
+
+
+def _visible_windows_win32() -> list[WindowInfo]:
+    import ctypes
+    from ctypes import wintypes
+
+    ensure_win32_dpi_awareness()
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    dwm = None
+    try:
+        dwm = ctypes.WinDLL("dwmapi")
+    except Exception:
+        pass
+    out: list[WindowInfo] = []
+    own_pid = os.getpid()
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def cb(hwnd, _lparam):
+        if not u32.IsWindowVisible(hwnd) or u32.IsIconic(hwnd):
+            return True
+        if dwm is not None:
+            cloaked = wintypes.DWORD(0)
+            try:
+                # DWMWA_CLOAKED = 14 (skip virtual-desktop / suspended UWP windows)
+                if dwm.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0 and cloaked.value:
+                    return True
+            except Exception:
+                pass
+        pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value or int(pid.value) == own_pid:
+            return True
+        length = u32.GetWindowTextLengthW(hwnd)
+        title = ""
+        if length > 0:
+            buf = ctypes.create_unicode_buffer(length + 1)
+            u32.GetWindowTextW(hwnd, buf, len(buf))
+            title = buf.value.strip()
+        if not title or title in OWN_TITLES:
+            return True
+        rect = wintypes.RECT()
+        got = False
+        if dwm is not None:
+            try:
+                if dwm.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)) == 0:
+                    got = True
+            except Exception:
+                pass
+        if not got and not u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return True
+        w, h = float(rect.right - rect.left), float(rect.bottom - rect.top)
+        if w <= 0 or h <= 0:
+            return True
+        app = _win32_process_name(int(pid.value))
+        out.append(WindowInfo(int(pid.value), title, app, float(rect.left), float(rect.top), w, h))
+        return True
+
+    try:
+        u32.EnumWindows(WNDENUMPROC(cb), 0)
+    except Exception:
+        return []
+    return out
+
+
+def parse_hyprland_visible_windows(clients_raw: str, monitors_raw: str | None = None) -> list[WindowInfo]:
+    """Parse mapped, non-hidden Hyprland windows currently on active workspaces."""
+    active_ws: set[int] = set()
+    if monitors_raw:
+        try:
+            for m in json.loads(monitors_raw):
+                ws = (m.get("activeWorkspace") or {}).get("id")
+                if ws is not None:
+                    active_ws.add(int(ws))
+        except Exception:
+            pass
+    out: list[WindowInfo] = []
+    for c in json.loads(clients_raw):
+        if not isinstance(c, dict) or not c.get("mapped", True) or c.get("hidden", False):
+            continue
+        ws = (c.get("workspace") or {}).get("id")
+        if active_ws and ws is not None and int(ws) not in active_ws:
+            continue
+        size = c.get("size") or []
+        at = c.get("at") or []
+        if len(size) != 2 or len(at) != 2 or float(size[0]) <= 0 or float(size[1]) <= 0:
+            continue
+        title = str(c.get("title") or "")
+        app = str(c.get("class") or c.get("initialClass") or "")
+        if title in OWN_TITLES or app.lower() == "tandem":
+            continue
+        out.append(WindowInfo(int(c.get("pid") or 0), title, app, float(at[0]), float(at[1]), float(size[0]), float(size[1])))
+    return out
+
+
+def parse_sway_visible_windows(tree_raw: str) -> list[WindowInfo]:
+    """Parse visible non-Tandem windows from `swaymsg -t get_tree`."""
+    out: list[WindowInfo] = []
+    stack = [json.loads(tree_raw)]
+    while stack:
+        n = stack.pop()
+        if n.get("visible") and n.get("pid"):
+            r, inner = n.get("rect") or {}, n.get("window_rect") or {}
+            w = float(inner.get("width") or r.get("width", 0))
+            h = float(inner.get("height") or r.get("height", 0))
+            title = str(n.get("name") or "")
+            app = str(n.get("app_id") or (n.get("window_properties") or {}).get("class") or "")
+            if w > 0 and h > 0 and title not in OWN_TITLES and app.lower() != "tandem":
+                out.append(WindowInfo(
+                    int(n["pid"]), title, app,
+                    float(r.get("x", 0) + inner.get("x", 0)), float(r.get("y", 0) + inner.get("y", 0)), w, h,
+                ))
+        stack.extend(n.get("nodes", []) + n.get("floating_nodes", []))
+    return out
+
+
+def visible_windows() -> list[WindowInfo]:
+    """All currently visible non-Tandem windows on screen (fail-soft [])."""
+    try:
+        if sys.platform == "darwin":
+            return _visible_windows_darwin()
+        if sys.platform == "win32":
+            return _visible_windows_win32()
+        if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+            clients = _run_text(["hyprctl", "-j", "clients"], 0.4)
+            if clients:
+                monitors = _run_text(["hyprctl", "-j", "monitors"], 0.4)
+                return parse_hyprland_visible_windows(clients, monitors)
+        if os.environ.get("SWAYSOCK") and shutil.which("swaymsg"):
+            tree = _run_text(["swaymsg", "-t", "get_tree"], 0.4)
+            if tree:
+                return parse_sway_visible_windows(tree)
+    except Exception:
+        return []
+    return []
+
+
 def is_tandem_window_floating() -> bool:
     """True if the Tandem bar is floating (safe to hide/show without retiling)."""
     if not (os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl")):

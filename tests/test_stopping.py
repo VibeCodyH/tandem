@@ -68,6 +68,7 @@ def app(monkeypatch):
     monkeypatch.setattr(mod, "active_window_info", lambda: None)
     monkeypatch.setattr(mod, "cursor_position", lambda: (0, 0))
     monkeypatch.setattr(mod, "focus_last_window", lambda: None)
+    monkeypatch.setattr(mod, "system_audio_playing", lambda: False)
     monkeypatch.setattr(mod.Marks, "show", lambda self, style, marks: None)
     prefs = {**default_ui_prefs(), "stt": "parakeet:local", "mode": "drive", "speak_replies": False, "live_provider": "fake:x"}
     e = mod.TandemEngine(prefs)

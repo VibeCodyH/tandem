@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import math
 import os
 import selectors
 import sys
@@ -25,19 +26,61 @@ LINUX_ESC_KEYCODE = 1  # evdev.ecodes.KEY_ESC
 TAKEOVER_DISTANCE = 60  # how far the pointer must really travel within MOVE_WINDOW_S
 MOVE_WINDOW_S = 0.5
 
+POINTER_PROFILES: dict[str, dict[str, float | bool]] = {
+    "normal": {"distance": float(TAKEOVER_DISTANCE), "drift_px_s": 0.0, "ignore_move": False},
+    "assistive": {"distance": 140.0, "drift_px_s": 0.0, "ignore_move": False},
+    "controller": {"distance": 64.0, "drift_px_s": 25.0, "ignore_move": False},
+    "keys_only": {"distance": float("inf"), "drift_px_s": 0.0, "ignore_move": True},
+}
+
 
 class PointerTravel:
-    """Tells someone taking the mouse from a shaking hand or a bumped desk.
+    """Tells someone taking the mouse from a shaking hand, bumped desk, or drifting controller.
 
     It counts how far the pointer ends up from where it was, not how much it
-    moved: a tremor goes back and forth, a takeover goes somewhere."""
+    moved: a tremor goes back and forth, a takeover goes somewhere. Optional
+    `drift_px_s` absorbs steady slow drift from joysticks or head-trackers, and
+    `ignore_move` limits takeover to deliberate clicks and key presses."""
 
-    def __init__(self, distance: float = TAKEOVER_DISTANCE):
-        self.distance = distance
-        self._moves: deque[tuple[float, int, int]] = deque()
+    def __init__(
+        self,
+        distance: float = TAKEOVER_DISTANCE,
+        *,
+        drift_px_s: float = 0.0,
+        ignore_move: bool = False,
+    ):
+        self.distance = float(distance)
+        self.drift_px_s = max(0.0, float(drift_px_s))
+        self.ignore_move = bool(ignore_move)
+        self._moves: deque[tuple[float, float, float]] = deque()
+        self._last_t: float | None = None
+
+    @classmethod
+    def from_profile(cls, profile: str = "normal") -> "PointerTravel":
+        spec = POINTER_PROFILES.get((profile or "normal").lower(), POINTER_PROFILES["normal"])
+        return cls(
+            distance=float(spec["distance"]),
+            drift_px_s=float(spec["drift_px_s"]),
+            ignore_move=bool(spec["ignore_move"]),
+        )
 
     def moved(self, dx: int, dy: int, now: float) -> bool:
-        self._moves.append((now, dx, dy))
+        if self.ignore_move:
+            self._last_t = now
+            return False
+        eff_dx, eff_dy = float(dx), float(dy)
+        if self.drift_px_s > 0.0 and self._last_t is not None:
+            dt = max(1e-3, min(MOVE_WINDOW_S, now - self._last_t))
+            step = math.hypot(eff_dx, eff_dy)
+            bleed = self.drift_px_s * dt
+            if step <= bleed:
+                self._last_t = now
+                return False
+            scale = (step - bleed) / step
+            eff_dx *= scale
+            eff_dy *= scale
+        self._last_t = now
+        self._moves.append((now, eff_dx, eff_dy))
         while now - self._moves[0][0] > MOVE_WINDOW_S:
             self._moves.popleft()
         x = sum(m[1] for m in self._moves)
@@ -54,6 +97,7 @@ class UserInputMonitor:
         killswitch: KillSwitch,
         on_user_input: Callable[[str], None] | None = None,
         on_kill: Callable[[], None] | None = None,
+        pointer_profile: str = "normal",
     ):
         self.killswitch = killswitch
         self.on_user_input = on_user_input
@@ -61,7 +105,8 @@ class UserInputMonitor:
         self.last_user_input: float | None = None  # time.monotonic
         self.user_events = 0
         self.error: str | None = None
-        self.travel = PointerTravel()
+        self.pointer_profile = pointer_profile
+        self.travel = PointerTravel.from_profile(pointer_profile)
         self._last_ptr: tuple[float, float] | None = None
         self.secure_desktop = False
         self.hook_refreshes = 0
@@ -73,6 +118,10 @@ class UserInputMonitor:
         self._stopped = threading.Event()
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
+
+    def set_profile(self, profile: str) -> None:
+        self.pointer_profile = profile if profile in POINTER_PROFILES else "normal"
+        self.travel = PointerTravel.from_profile(self.pointer_profile)
 
     # Exposed for tests: feed a synthetic event description.
     def handle(self, kind: str, keycode: int | None, tagged: bool, now: float | None = None) -> None:

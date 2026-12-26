@@ -13,6 +13,19 @@ from pathlib import Path
 from typing import Any
 
 from .clock import SessionClock
+from .safety.shield import redact_secrets, scrub_home_path
+
+
+def _scrub(value: Any, home: str) -> Any:
+    if isinstance(value, str):
+        return scrub_home_path(redact_secrets(value), home)
+    if isinstance(value, dict):
+        return {k: _scrub(v, home) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub(v, home) for v in value]
+    if isinstance(value, tuple):
+        return [_scrub(v, home) for v in value]
+    return value
 
 
 class Telemetry:
@@ -22,6 +35,7 @@ class Telemetry:
         self.enabled = enabled
         self.path: Path | None = None
         self._fh = None
+        self._home = str(Path.home())
         if enabled:
             d = Path(runs_dir)
             d.mkdir(parents=True, exist_ok=True)
@@ -31,7 +45,8 @@ class Telemetry:
     def event(self, type_: str, **fields: Any) -> None:
         if not self._fh:
             return
-        rec = {"t": round(self.clock.now(), 4), "type": type_, **fields}
+        safe_fields = _scrub(fields, self._home)
+        rec = {"t": round(self.clock.now(), 4), "type": type_, **safe_fields}
         self._fh.write(json.dumps(rec, default=str) + "\n")
         self._fh.flush()
 
