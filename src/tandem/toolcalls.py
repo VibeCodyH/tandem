@@ -60,7 +60,7 @@ def use_tools(provider, setting: str = "auto") -> bool:
 def model_wants_tools(model: str) -> bool:
     """Measured on Tandem's own click test: these aim well with tool calls and
     miss most targets when they write command lines."""
-    return bool(re.search(r"northcua|qwen3\.?5|holo-?[34]", model.lower().replace("_", "-")))
+    return bool(re.search(r"northcua|qwen3\.?5|holo-?[34]|tandem-?(?:holo|4b|9b|35b|cu|computer-?use)", model.lower().replace("_", "-")))
 
 
 def as_line(name: str, args: dict[str, Any]) -> str | None:

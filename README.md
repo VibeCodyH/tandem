@@ -61,7 +61,37 @@ A few choices that matter if your hands or voice do not always cooperate:
 
 Everything else goes to the AI model you pick: *"find the cheapest flight on this page and open it"*. It works with OpenAI, Google Gemini, Claude, OpenRouter, Mistral, your signed-in ChatGPT Codex, Claude or Gemini CLI, or local models through Ollama, vLLM, LM Studio or any OpenAI-compatible vision server.
 
-Some small local models only aim well when they answer with tool calls. Tandem does that by itself for Holo 3 and 4, NorthCUA and Qwen3.5. For another one, put `tool_calls = "on"` in `~/.config/tandem/config.toml`.
+Some small local models only aim well when they answer with tool calls. Tandem does that by itself for **Tandem-4B** (`tandem-holo31-4b-r2` / `tandem-holo31-4b-r2-q4km`), Holo 3 and 4, NorthCUA and Qwen3.5. For another one, put `tool_calls = "on"` in `~/.config/tandem/config.toml`.
+
+### Free local model (no API bill, runs on 6–8 GB GPUs)
+
+Tandem's clean-room Apache-2.0 fine-tune of `Hcompany/Holo-3.1-4B` (**Tandem-4B R2**) closes the gap to paid cloud models at $0 to run:
+
+| Model (Apache-2.0 local) | File size | VRAM | MiniWoB++ (130) | Unseen (117) |
+|---|---|---|---|---|
+| **Tandem-4B R2 (`Q4_K_M`)** | 2.6 GB + 642 MB mmproj | ~4–4.7 GB (fits 6 GB GPUs) | **82 / 130** (+16 vs base) | **73 / 117** |
+| **Tandem-4B R2 (`Q8_0`)** | 4.2 GB + 642 MB mmproj | ~6.4 GB (fits 8 GB GPUs) | **78 / 130** (+12 vs base) | **70 / 117** |
+| Untuned `Holo-3.1-4B` (`Q8_0`) | 4.2 GB + 642 MB mmproj | ~6.4 GB | 66 / 130 | 59 / 117 |
+| Paid `Claude Haiku` (cloud ref.) | Cloud ($) | — | 84 / 130 | 75 / 117 |
+
+Serve it locally with `llama-server` and point Tandem at it:
+
+```bash
+llama-server \
+  -m tandem-holo31-4b-r2-q4km.gguf \
+  --mmproj holo31-4b-mmproj.gguf \
+  --alias tandem-holo31-4b-r2-q4km \
+  -ngl 999 -fa on --jinja --reasoning-format deepseek \
+  --host 127.0.0.1 --port 8000 -c 16384 -np 1
+```
+
+Then select **`openai-compatible:tandem-holo31-4b-r2-q4km`** (or **`openai-compatible:tandem-holo31-4b-r2`** for `Q8_0`) in **Settings → Planner model**, or set in `~/.config/tandem/config.toml`:
+
+```toml
+provider = "openai-compatible:tandem-holo31-4b-r2-q4km"
+[base_urls]
+openai-compatible = "http://127.0.0.1:8000/v1"
+```
 
 On Linux the model gets a screenshot and a numbered list of the buttons, links and fields in the window you are using. It answers with *click #7*, and Tandem looks up number 7 again right before clicking. If that button moved, the click follows it. If it is gone, nothing is clicked and nothing after it is typed. The list holds names, which boxes are ticked and which field has the keyboard, never what is written in a field, and it is not sent for password managers or private browser windows. A task gets 30 looks at the screen or 10 minutes, and Tandem tells you when it is stuck.
 

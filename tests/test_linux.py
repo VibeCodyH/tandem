@@ -174,6 +174,8 @@ def test_codex_provider_registry_and_discovery_ranking():
     assert ranked[0] == "gpt-6.3-astra"
     assert ranked[1] == "gpt-5.4"
     assert "openai:gpt-6.3-astra" in CURATED_PLANNER_MODELS
+    assert "openai-compatible:tandem-holo31-4b-r2" in CURATED_PLANNER_MODELS
+    assert "openai-compatible:tandem-holo31-4b-r2-q4km" in CURATED_PLANNER_MODELS
     assert image_part(Frame(b"jpg", 10, 10, 0.0))["detail"] == "high"
 
 
