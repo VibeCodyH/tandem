@@ -90,12 +90,13 @@ def _pythons() -> list[str]:
 
 def make_venv(target: Path, say: Say) -> None:
     problem = ""
+    venv_py = target / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     for python in _pythons():
         shutil.rmtree(target, ignore_errors=True)
         steps = [
             [python, "-m", "venv", str(target)],
-            [str(target / "bin/python"), "-m", "pip", "install", "-q", "--only-binary=:all:", *PACKAGES],
-            [str(target / "bin/python"), "-c", "import sherpa_onnx, numpy"],
+            [str(venv_py), "-m", "pip", "install", "-q", "--only-binary=:all:", *PACKAGES],
+            [str(venv_py), "-c", "import sherpa_onnx, numpy"],
         ]
         for step in steps:
             done = subprocess.run(step, capture_output=True, text=True)
@@ -107,6 +108,91 @@ def make_venv(target: Path, say: Say) -> None:
             return
     shutil.rmtree(target, ignore_errors=True)
     raise SetupError(f"could not install the speech library: {problem}")
+
+
+def _download_unchecked(url: str, dest: Path, say: Say) -> None:
+    part = dest.with_name(dest.name + ".part")
+    have = part.stat().st_size if part.exists() else 0
+    headers = {"Range": f"bytes={have}-"} if have else {}
+    with httpx.stream("GET", url, headers=headers, follow_redirects=True, timeout=60.0) as resp:
+        if resp.status_code != 416:
+            resp.raise_for_status()
+            if resp.status_code != 206:
+                have = 0
+            total = have + int(resp.headers.get("content-length") or 0)
+            shown = -1
+            with part.open("ab" if have else "wb") as fh:
+                for block in resp.iter_bytes(1 << 20):
+                    fh.write(block)
+                    have += len(block)
+                    percent = have * 100 // total if total else 0
+                    if percent // 10 != shown:
+                        shown = percent // 10
+                        say(f"  {percent}% of {total / 1e6:.0f} MB")
+    part.replace(dest)
+
+
+def _unpack_tree(archive: Path, target: Path) -> None:
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        with tarfile.open(archive) as tar:
+            tar.extractall(tmp, filter="data")
+        extracted = Path(tmp) / target.name
+        if not extracted.is_dir():
+            dirs = [p for p in Path(tmp).iterdir() if p.is_dir()]
+            if not dirs:
+                raise SetupError(f"unexpected archive layout in {archive.name}")
+            extracted = dirs[0]
+        if target.exists():
+            shutil.rmtree(target)
+        extracted.rename(target)
+
+
+def install_tts(say: Say = print) -> None:
+    """Install the offline sherpa-onnx neural TTS voice (~65 MB, works on Linux/macOS/Windows)."""
+    from .audio.tts import DEFAULT_TTS_MODEL, DEFAULT_TTS_URL, LocalNeuralTTS
+
+    if LocalNeuralTTS.is_available():
+        say("Local neural TTS is already installed.")
+        return
+    HOME.mkdir(parents=True, exist_ok=True)
+    if ParakeetLocalTranscription.find_python() is None:
+        say("Installing the speech library...")
+        make_venv(HOME / "voice-venv", say)
+    if LocalNeuralTTS.find_model() is None:
+        models = HOME / "models"
+        models.mkdir(exist_ok=True)
+        archive = models / f"{DEFAULT_TTS_MODEL}.tar.bz2"
+        if not archive.exists():
+            say(f"Downloading local neural voice ({DEFAULT_TTS_MODEL})...")
+            _download_unchecked(DEFAULT_TTS_URL, archive, say)
+        say("Unpacking neural voice...")
+        _unpack_tree(archive, models / DEFAULT_TTS_MODEL)
+        archive.unlink(missing_ok=True)
+    say("Done. Tandem now speaks with local neural TTS.")
+
+
+def install_wake(say: Say = print) -> None:
+    """Install the ~5 MB sherpa-onnx KeywordSpotter wake-word model (<15 MB RAM while asleep)."""
+    from .audio.wakeword import DEFAULT_WAKE_MODEL, DEFAULT_WAKE_URL, WakeWordDetector
+
+    if WakeWordDetector.is_available():
+        say("Offline wake-word model is already installed.")
+        return
+    HOME.mkdir(parents=True, exist_ok=True)
+    if ParakeetLocalTranscription.find_python() is None:
+        say("Installing the speech library...")
+        make_venv(HOME / "voice-venv", say)
+    if WakeWordDetector.find_model() is None:
+        models = HOME / "models"
+        models.mkdir(exist_ok=True)
+        archive = models / f"{DEFAULT_WAKE_MODEL}.tar.bz2"
+        if not archive.exists():
+            say(f"Downloading wake-word model ({DEFAULT_WAKE_MODEL}, ~5 MB)...")
+            _download_unchecked(DEFAULT_WAKE_URL, archive, say)
+        say("Unpacking wake-word model...")
+        _unpack_tree(archive, models / DEFAULT_WAKE_MODEL)
+        archive.unlink(missing_ok=True)
+    say('Done. Tandem can now sleep at <15 MB RAM and wake on "Hey Tandem".')
 
 
 def install(say: Say = print) -> None:

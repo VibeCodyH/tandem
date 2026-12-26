@@ -24,10 +24,13 @@ from ..act.ax import active_window, element_chain, query_actionable_elements
 from ..act.executor import Executor, Stoppable, Stopped
 from ..act.interrupt import UserInputMonitor
 from ..act.mapping import Mapping
+from ..audio.agc import AdaptiveAGC
+from ..audio.echo import EchoCanceller
 from ..audio.listener import Listener
 from ..audio.sources import AudioStreamPlayer, QuietWatch, Speaker, mic_chunks, pcm_rms, resample, system_audio_playing
 from ..audio.stt import STT, ParakeetLocalTranscription, make_stt
 from ..audio.vad import EnergyVAD
+from ..audio.wakeword import WakeWordDetector
 from ..brain import Brain, BrainConfig
 from ..brain.controls import Controls
 from ..capture.backends import make_backend
@@ -129,7 +132,10 @@ class TandemEngine(QObject):
         self._active_brain: Brain | None = None
         self._voice_on = False
         self._live_on = False
-        self._speaker = Speaker()
+        self._aec = EchoCanceller()
+        self._agc = AdaptiveAGC(on_silence_change=self._on_mic_silence)
+        self._wakeword: WakeWordDetector | None = None
+        self._speaker = Speaker(on_playback_pcm=self._on_playback_pcm)
         self._handsfree = HandsFree(
             corrections=dict(self.prefs.get("voice_corrections") or {}), asleep=bool(os.environ.get("TANDEM_START_ASLEEP"))
         )
@@ -156,6 +162,25 @@ class TandemEngine(QObject):
 
         # Start global listen-only Esc x2 + user-input monitor right away!
         self._start_monitor()
+
+    def _on_playback_pcm(self, pcm: bytes, rate: int) -> None:
+        if self.prefs.get("software_aec", True):
+            self._aec.feed_reference(pcm, rate)
+
+    def _on_mic_silence(self, silent: bool) -> None:
+        if self._handsfree.asleep:
+            return  # never log or emit anything from room audio while asleep
+        if silent:
+            msg = "Microphone appears muted or silent — check your mic switch or audio input."
+            self.log_line.emit(msg)
+            self.say_received.emit("Mic silent — check mute switch")
+        else:
+            self.log_line.emit("Microphone audio detected again.")
+
+    def _wake_detector(self) -> WakeWordDetector | None:
+        if self._wakeword is None and WakeWordDetector.is_available():
+            self._wakeword = WakeWordDetector()
+        return self._wakeword
 
     def _write_app_log(self, line: str) -> None:
         try:
@@ -325,6 +350,11 @@ class TandemEngine(QObject):
         except Exception:
             pass
         self._marks.close()
+        if hasattr(self._speaker, "close"):
+            self._speaker.close()
+        if self._wakeword is not None:
+            self._wakeword.close()
+            self._wakeword = None
         for stt in ParakeetLocalTranscription._shared.values():
             stt.close()
         if self._monitor is not None:
@@ -634,8 +664,20 @@ class TandemEngine(QObject):
             await self._sleep()
         elif kind == "wake":
             self._handsfree.asleep = False
-            self._announce("Listening.")
-            self._show_resting_state()
+            if intent.text.strip():
+                self.log_line.emit(f"Single-breath wake command: {intent.text!r}")
+                follow = self._handsfree.route(
+                    intent.text,
+                    busy=self._busy,
+                    confirming=bool(self._confirm_futs),
+                    scrolling=self._scroll_speed is not None,
+                    confirm_verb=self._confirm_verb,
+                    require_verb=bool(self.prefs.get("strict_verb_confirm", False)),
+                )
+                await self._act_on(follow)
+            else:
+                self._announce("Listening.")
+                self._show_resting_state()
         elif kind == "mic_off":
             self._announce("Microphone off.")
             # Not awaited: we are inside the loop it cancels.
@@ -850,12 +892,14 @@ class TandemEngine(QObject):
         await self._stop_task()
         self._pointing.hide()
         self._handsfree.dictating = False
-        listening, local = self._voice_on or self._live_on, self._local_stt()
-        if listening and local is None:
+        listening = self._voice_on or self._live_on
+        wake = self._wake_detector()
+        local = self._local_stt()
+        if listening and wake is None and local is None:
             # Waiting for a wake phrase with a cloud recogniser would stream the room to it.
             self._announce(
-                "I can only sleep with the offline speech model, so I am still listening. "
-                "Install it with: tandem voice-setup. Or say: turn off the microphone."
+                "I can only sleep with an offline speech or wake-word model, so I am still listening. "
+                "Install it with: tandem wake-setup or tandem voice-setup. Or say: turn off the microphone."
             )
             self._show_resting_state()
             return
@@ -864,14 +908,24 @@ class TandemEngine(QObject):
             asyncio.create_task(self._sleep_from_live())  # not awaited: Live may be what called us
             return
         if listening:
-            try:
-                await local.warm()
-            except Exception as exc:  # asleep, it could never be woken by voice
-                self._announce(f"The offline speech model does not work, so I am still listening. {exc}")
-                self._show_resting_state()
-                return
+            if wake is not None:
+                try:
+                    await wake.warm()
+                    # Free the ~1 GB Parakeet worker while the ~5 MB KWS model guards sleep!
+                    if local is not None:
+                        local.close()
+                except Exception as exc:
+                    self.log_line.emit(f"Wake-word model failed ({exc}); falling back to offline STT")
+                    wake = None
+            if wake is None and local is not None:
+                try:
+                    await local.warm()
+                except Exception as exc:  # asleep, it could never be woken by voice
+                    self._announce(f"The offline speech model does not work, so I am still listening. {exc}")
+                    self._show_resting_state()
+                    return
         self._handsfree.asleep = True
-        self._announce('Asleep. Say "wake up" when you need me.')
+        self._announce('Asleep. Say "wake up" or "Hey Tandem" when you need me.')
         self.state_changed.emit("Asleep" if self._voice_on else "Idle")
 
     async def _sleep_from_live(self) -> None:
@@ -1161,7 +1215,7 @@ class TandemEngine(QObject):
             if local is not None:
                 # Load it now: it answers when the cloud fails, and while asleep.
                 asyncio.create_task(self._warm(local))
-            if self._handsfree.asleep and local is None:
+            if self._handsfree.asleep and local is None and self._wake_detector() is None:
                 self._handsfree.asleep = False
             self.log_line.emit(f"Listening ({stt.name}) — speak naturally")
             self.state_changed.emit(self._resting_state())
@@ -1206,6 +1260,16 @@ class TandemEngine(QObject):
             # someone who chose a longer pause still needs part of it.
             return max(450, patience // 2) if self._busy else patience
 
+        async def on_wake(ev) -> None:
+            self._handsfree.asleep = False
+            kw = getattr(ev, "keyword", "") or "wake word"
+            self.log_line.emit(f"Woke via KeywordSpotter ({kw})")
+            if not getattr(ev, "trailing_pcm", b""):
+                self._announce("Listening.")
+            self._show_resting_state()
+
+        self._agc.reset()
+        self._aec.clear_reference()
         return Listener(
             # "Stop" and "confirm" must not wait for a network, or need one.
             lambda: local if local is not None and (self._handsfree.asleep or self._busy or self._confirm_futs) else stt,
@@ -1220,6 +1284,11 @@ class TandemEngine(QObject):
             urgent=lambda: self._busy or bool(self._confirm_futs),
             on_transcribing=transcribing,
             on_problem=problem,
+            agc=self._agc if self.prefs.get("mic_agc", True) else None,
+            aec=self._aec if self.prefs.get("software_aec", True) else None,
+            wakeword=self._wake_detector(),
+            is_asleep=lambda: self._handsfree.asleep,
+            on_wake=on_wake,
         )
 
     # ------------------------------------------------------ realtime live mode
@@ -1309,7 +1378,9 @@ class TandemEngine(QObject):
         local = self._local_stt()
         warming = asyncio.create_task(self._warm(local)) if local is not None else None
         engine = self
-        player = self._live_player = AudioStreamPlayer(rate=24000, echo_tail_s=0.65).start()
+        player = self._live_player = AudioStreamPlayer(
+            rate=24000, echo_tail_s=0.65, on_playback_pcm=self._on_playback_pcm
+        ).start()
         speech = EnergyVAD(rate=16000, margin_db=10.0, min_db=-46.0, noise_db=-52.0)
         tool_busy = False
         control_task: asyncio.Task | None = None

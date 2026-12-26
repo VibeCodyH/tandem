@@ -810,6 +810,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("voice-setup", help="install offline speech recognition (no key, no network, instant stop)").set_defaults(
         func=cmd_voice_setup
     )
+    sub.add_parser("tts-setup", help="install local neural text-to-speech voice (sherpa-onnx Piper)").set_defaults(
+        func=cmd_tts_setup
+    )
+    sub.add_parser("wake-setup", help='install ~5 MB offline wake-word detector ("Hey Tandem")').set_defaults(
+        func=cmd_wake_setup
+    )
     auto_p = sub.add_parser("autostart", help='start Tandem asleep at login, ready for "wake up"')
     auto_p.add_argument("state", choices=["on", "off"])
     auto_p.set_defaults(func=cmd_autostart)
@@ -893,6 +899,18 @@ def cmd_voice_setup(args) -> int:
     from .voice_setup import install
 
     return _setup(install)
+
+
+def cmd_tts_setup(args) -> int:
+    from .voice_setup import install_tts
+
+    return _setup(install_tts)
+
+
+def cmd_wake_setup(args) -> int:
+    from .voice_setup import install_wake
+
+    return _setup(install_wake)
 
 
 def cmd_autostart(args) -> int:

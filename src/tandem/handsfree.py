@@ -218,7 +218,12 @@ class HandsFree:
         if said.endswith(" cancel cancel"):
             return Intent("ignore", "you cancelled that")
         if self.asleep:
-            return Intent("wake") if said in WAKE else Intent("ignore", "asleep")
+            from .audio.wakeword import split_single_breath_wake
+
+            woke, trailing = split_single_breath_wake(text)
+            if woke or said in WAKE:
+                return Intent("wake", trailing)
+            return Intent("ignore", "asleep")
 
         if self.dictating and not confirming and not busy:
             core = FILLER.sub("", said)
