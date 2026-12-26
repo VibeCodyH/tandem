@@ -47,6 +47,11 @@ class Listener:
         urgent: Callable[[], bool] = lambda: False,
         partial_interval_s: float = 0.25,
         urgent_partial_interval_s: float = 0.12,
+        agc: object | None = None,
+        aec: object | None = None,
+        wakeword: object | None = None,
+        is_asleep: Callable[[], bool] = lambda: False,
+        on_wake: Callable[[object], Awaitable[None]] | None = None,
     ):
         self.pick_stt = pick_stt
         self.on_text = on_text
@@ -70,6 +75,11 @@ class Listener:
         self.urgent = urgent
         self.partial_interval_s = partial_interval_s
         self.urgent_partial_interval_s = urgent_partial_interval_s
+        self.agc = agc
+        self.aec = aec
+        self.wakeword = wakeword
+        self.is_asleep = is_asleep
+        self.on_wake = on_wake
         self._over_speech = False
         self._carry = ""
         self._carry_parts = 0
@@ -78,9 +88,26 @@ class Listener:
         self._last_partial_t = 0.0
         self._partial_slot: tuple[bytes, int, bool, int] | None = None
         self._partial_wakeup: asyncio.Event | None = None
+        self._wake_q: asyncio.Queue[tuple[bytes, int]] = asyncio.Queue(maxsize=32)
         self._q: asyncio.Queue[tuple[bytes, int, bool, bool]] = asyncio.Queue(maxsize=4)
 
     def feed(self, chunk: bytes, rate: int = RATE) -> None:
+        if self.agc is not None and not self.muted():
+            chunk = self.agc.process(chunk, rate)
+        if self.aec is not None and not self.muted():
+            chunk = self.aec.process(chunk, rate)
+        if self.wakeword is not None and self.is_asleep():
+            self.vad.reset()
+            self._partial_slot = None
+            self.on_level(0.0)
+            if not self.muted():
+                if self._wake_q.full():
+                    try:
+                        self._wake_q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                self._wake_q.put_nowait((chunk, rate))
+            return
         over = self.speaking()
         if self.muted() or (over and (self.on_interrupt is None or self.fallback is None)):
             self.vad.reset()
@@ -225,10 +252,46 @@ class Listener:
             except Exception as exc:
                 self.on_problem(f"{type(exc).__name__}: {exc}")
 
+    async def wake_loop(self) -> None:
+        """Low-RAM streaming wake-word consumer while Tandem is asleep."""
+        if self.wakeword is None:
+            return
+        while True:
+            chunk, rate = await self._wake_q.get()
+            if not self.is_asleep():
+                continue
+            try:
+                ev = await self.wakeword.feed(chunk, rate)
+            except Exception as exc:
+                self.on_problem(f"Wake-word detector failed: {exc}")
+                continue
+            if ev is None:
+                continue
+            self.vad.reset()
+            self._partial_slot = None
+            if self.on_wake is not None:
+                try:
+                    await self.on_wake(ev)
+                except Exception as exc:
+                    self.on_problem(f"{type(exc).__name__}: {exc}")
+            # If the user spoke a command in the same breath ("Hey Tandem, open YouTube"),
+            # queue the trailing audio directly for transcription!
+            trailing = getattr(ev, "trailing_pcm", b"")
+            ev_rate = int(getattr(ev, "rate", rate) or rate)
+            if (
+                trailing
+                and len(trailing) >= ev_rate * 2 * self.min_speech_ms // 1000
+                and pcm_rms(trailing) >= self.min_level
+            ):
+                if self._q.full():
+                    self._q.get_nowait()
+                self._q.put_nowait((trailing, ev_rate, False, False))
+
     async def run(self, *, retry_s: float = 0.5, max_retry_s: float = 10.0) -> None:
         """Listen until cancelled, reopening the microphone whenever it goes away."""
         worker = asyncio.create_task(self.transcripts())
         partial_worker = asyncio.create_task(self.partials()) if self.on_partial is not None else None
+        wake_worker = asyncio.create_task(self.wake_loop()) if self.wakeword is not None else None
         delay = retry_s
         try:
             while True:
@@ -251,4 +314,7 @@ class Listener:
             if partial_worker is not None:
                 partial_worker.cancel()
                 tasks.append(partial_worker)
+            if wake_worker is not None:
+                wake_worker.cancel()
+                tasks.append(wake_worker)
             await asyncio.gather(*tasks, return_exceptions=True)

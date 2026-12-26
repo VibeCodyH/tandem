@@ -9,6 +9,7 @@ import math
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import wave
 from pathlib import Path
@@ -433,9 +434,16 @@ class AudioStreamPlayer:
     acoustic echo tail) so the microphone can be gated while the agent speaks.
     """
 
-    def __init__(self, rate: int = 24000, *, echo_tail_s: float = 0.65) -> None:
+    def __init__(
+        self,
+        rate: int = 24000,
+        *,
+        echo_tail_s: float = 0.65,
+        on_playback_pcm: Callable[[bytes, int], None] | None = None,
+    ) -> None:
         self.rate = rate
         self.echo_tail_s = echo_tail_s
+        self.on_playback_pcm = on_playback_pcm
         self._q: asyncio.Queue[bytes | None] = asyncio.Queue()
         self._task: asyncio.Task | None = None
         self._proc: asyncio.subprocess.Process | None = None
@@ -453,6 +461,11 @@ class AudioStreamPlayer:
     def write(self, pcm: bytes) -> None:
         if not pcm:
             return
+        if self.on_playback_pcm is not None:
+            try:
+                self.on_playback_pcm(pcm, self.rate)
+            except Exception:
+                pass
         dur = len(pcm) / float(self.rate * 2)
         now = time.monotonic()
         base = max(now, self._playing_until - self.echo_tail_s)
@@ -535,41 +548,132 @@ class AudioStreamPlayer:
 
 
 class Speaker:
-    """Local text to speech that knows when it is still talking, so the
-    microphone can ignore Tandem's own voice."""
+    """Local text-to-speech that knows when it is still talking, so the
+    microphone can ignore or echo-cancel Tandem's own voice.
+
+    Priority order:
+    1. Streaming local neural TTS via sherpa-onnx (Kokoro / Piper) when installed,
+       with sentence-chunked instant barge-in and AEC playback reference tap.
+    2. Native OS speech fallback: `say` (macOS), safe `System.Speech` PowerShell
+       (Windows), `spd-say` / `espeak-ng` (Linux).
+    """
 
     TAIL_S = 0.35  # room echo after the last word
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        on_playback_pcm: Callable[[bytes, int], None] | None = None,
+        neural_tts: object | None = None,
+    ) -> None:
+        self.on_playback_pcm = on_playback_pcm
+        self._neural = neural_tts
+        self._neural_checked = neural_tts is not None
         self._proc: subprocess.Popen | None = None
+        self._thread: threading.Thread | None = None
+        self._cancel = threading.Event()
         self._quiet_at = 0.0
         self.text = ""  # what it is saying, or said last
 
     @staticmethod
-    def command(text: str) -> list[str] | None:
-        if sys.platform == "darwin":
+    def command(text: str, *, platform: str | None = None) -> list[str] | None:
+        plat = sys.platform if platform is None else platform
+        if plat == "darwin":
             return ["say", "--", text]
+        if plat == "win32":
+            from .tts import windows_tts_command
+
+            cmd, _ = windows_tts_command(text)
+            return cmd
         if shutil.which("spd-say"):
             return ["spd-say", "--wait", "--", text]
         if shutil.which("espeak-ng"):
             return ["espeak-ng", "-s", "175", "--", text]
         return None
 
-    def say(self, text: str) -> None:
-        clean = (text or "").strip()
-        cmd = self.command(clean) if clean else None
+    def _get_neural(self):
+        if not self._neural_checked:
+            self._neural_checked = True
+            try:
+                from .tts import LocalNeuralTTS
+
+                if LocalNeuralTTS.is_available():
+                    self._neural = LocalNeuralTTS()
+            except Exception:
+                self._neural = None
+        return self._neural
+
+    def _run_neural(self, text: str, cancel: threading.Event) -> None:
+        from .tts import chunk_sentences, play_pcm_interruptible
+
+        neural = self._get_neural()
+        if neural is None:
+            return
+        try:
+            for sentence in chunk_sentences(text):
+                if cancel.is_set():
+                    return
+                pcm, rate = neural.synthesize(sentence)
+                if cancel.is_set() or not pcm:
+                    return
+                played = play_pcm_interruptible(pcm, rate, cancel, on_chunk=self.on_playback_pcm)
+                if not played:
+                    return
+        except Exception:
+            # Fall back softly if neural TTS fails mid-utterance
+            if not cancel.is_set():
+                self._spawn_os_tts(text)
+        finally:
+            self._quiet_at = time.monotonic() + self.TAIL_S
+
+    def _spawn_os_tts(self, clean_text: str) -> None:
+        if sys.platform == "win32":
+            from .tts import windows_tts_command
+
+            cmd, env = windows_tts_command(clean_text)
+            try:
+                self._proc = subprocess.Popen(
+                    cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                )
+            except OSError:
+                self._proc = None
+            return
+        cmd = self.command(clean_text)
         if cmd is None:
             return
-        self.stop()
-        self.text = clean
         try:
             self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
             self._proc = None
 
+    def say(self, text: str) -> None:
+        clean_text = (text or "").strip()
+        if not clean_text:
+            return
+        self.stop()
+        self.text = clean_text
+        if self._get_neural() is not None:
+            cancel = threading.Event()
+            self._cancel = cancel
+            t = threading.Thread(
+                target=self._run_neural,
+                args=(clean_text, cancel),
+                name="tandem-neural-tts",
+                daemon=True,
+            )
+            self._thread = t
+            t.start()
+            return
+        self._spawn_os_tts(clean_text)
+
     @property
     def speaking(self) -> bool:
         now = time.monotonic()
+        if self._thread is not None:
+            if self._thread.is_alive():
+                self._quiet_at = now + self.TAIL_S
+                return True
+            self._thread = None
         if self._proc is not None:
             if self._proc.poll() is None:
                 self._quiet_at = now + self.TAIL_S
@@ -578,11 +682,22 @@ class Speaker:
         return now < self._quiet_at
 
     def stop(self) -> None:
+        self._cancel.set()
+        self._thread = None
         if self._proc is not None and self._proc.poll() is None:
-            if self._proc.args[0] == "spd-say":
+            if self._proc.args and self._proc.args[0] == "spd-say":
                 # Ending the client does not silence the service that speaks for it.
                 try:
                     subprocess.Popen(["spd-say", "-S"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 except OSError:
                     pass
             self._proc.terminate()
+        self._proc = None
+
+    def close(self) -> None:
+        self.stop()
+        if self._neural is not None and hasattr(self._neural, "close"):
+            try:
+                self._neural.close()
+            except Exception:
+                pass

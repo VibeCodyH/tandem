@@ -772,6 +772,20 @@ class SettingsDialog(QDialog):
         )
         aform.addRow(self.strict_verb_chk)
 
+        self.agc_chk = QCheckBox("Auto-boost quiet microphone & warn if muted (AGC)")
+        self.agc_chk.setChecked(bool(self.prefs.get("mic_agc", True)))
+        self.agc_chk.setAccessibleDescription(
+            "Smoothly boosts soft or far-field speech without amplifying background noise, and warns if the mic is muted."
+        )
+        aform.addRow(self.agc_chk)
+
+        self.aec_chk = QCheckBox("Software echo cancellation (talk over Tandem's voice)")
+        self.aec_chk.setChecked(bool(self.prefs.get("software_aec", True)))
+        self.aec_chk.setAccessibleDescription(
+            "Cancels Tandem's own spoken replies from your microphone on Linux, macOS, and Windows."
+        )
+        aform.addRow(self.aec_chk)
+
         corr_box = QWidget()
         corr_lay = QVBoxLayout(corr_box)
         corr_lay.setContentsMargins(0, 0, 0, 0)
@@ -988,6 +1002,8 @@ class SettingsDialog(QDialog):
         self.prefs["confirm_timeout_s"] = int(self.confirm_time_cb.currentData() or 60)
         self.prefs["pointer_takeover"] = str(self.takeover_cb.currentData() or "normal")
         self.prefs["strict_verb_confirm"] = self.strict_verb_chk.isChecked()
+        self.prefs["mic_agc"] = self.agc_chk.isChecked()
+        self.prefs["software_aec"] = self.aec_chk.isChecked()
         corrections: dict[str, str] = {}
         for row in range(self.corrections_table.rowCount()):
             heard_item = self.corrections_table.item(row, 0)

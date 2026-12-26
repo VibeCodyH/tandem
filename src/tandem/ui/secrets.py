@@ -174,6 +174,8 @@ def default_ui_prefs() -> dict[str, Any]:
         "pointer_takeover": "normal",  # "normal" | "assistive" | "controller" | "keys_only"
         "quiet_watch": True,  # block voice confirm while speakers are playing external audio
         "strict_verb_confirm": False,  # require "yes, send" / "yes, delete" / "yes, pay" for high-risk actions
+        "mic_agc": True,  # auto-boost quiet voices + warn on digitally silent/muted mic
+        "software_aec": True,  # cancel Tandem's own spoken voice across Linux/macOS/Windows
         "start_asleep": False,  # start at login, listening only for "wake up"
         "reduced_motion": False,
         "large_ui": False,

@@ -159,8 +159,12 @@ class ParakeetLocalTranscription:
     @classmethod
     def python_candidates(cls) -> list[Path]:
         env = os.environ.get("TANDEM_PARAKEET_PYTHON")
+        win_py = Path.home() / ".local/share/tandem/voice-venv/Scripts/python.exe"
+        unix_py = Path.home() / ".local/share/tandem/voice-venv/bin/python"
         return ([Path(env)] if env else []) + [
-            Path.home() / ".local/share/tandem/voice-venv/bin/python",
+            win_py if sys.platform == "win32" else unix_py,
+            unix_py,
+            win_py,
             Path.home() / ".local/share/parakeet-dictate/venv/bin/python",
         ]
 
