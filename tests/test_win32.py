@@ -22,6 +22,7 @@ from tandem.act.win32 import (
     MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_MOVE_NOCOALESCE,
     MOUSEEVENTF_VIRTUALDESK,
     MOUSEEVENTF_WHEEL,
     WHEEL_DELTA,
@@ -86,7 +87,7 @@ def test_win32_backend_stamps_our_tag_and_encodes_events():
 
     assert all(ev[-1] == OUR_TAG for ev in fake.sent), "every Win32 SendInput event must carry OUR_TAG"
     # Click move + down + move + up
-    assert fake.sent[0][4] == (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)
+    assert fake.sent[0][4] == (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE_NOCOALESCE)
     assert fake.sent[1][4] == MOUSEEVENTF_LEFTDOWN
     assert fake.sent[3][4] == MOUSEEVENTF_LEFTUP
 

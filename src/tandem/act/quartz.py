@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import time
 
+from .clipboard import PASTE_MIN_CHARS, paste_darwin
 from .events import OSEvent
 
 OUR_TAG = 0x05C7D1FE  # "tandem" marker in kCGEventSourceUserData
@@ -62,6 +63,16 @@ class QuartzBackend:
                 return code
         raise ValueError("unavailable key in active layout")
 
+    def _send_cmd_v(self) -> None:
+        from .keys import KEY_CODES, MODIFIER_FLAGS
+
+        Q = self.Q
+        cmd_flag = MODIFIER_FLAGS["cmd"]
+        v_code = KEY_CODES["v"]
+        for down in (True, False):
+            ev = Q.CGEventCreateKeyboardEvent(self.source, v_code, down)
+            self._post(ev, cmd_flag)
+
     def post(self, e: OSEvent) -> None:
         Q = self.Q
         if e.kind == "sleep":
@@ -98,9 +109,12 @@ class QuartzBackend:
                 self.down_codes.pop(e.key, None)
             return
         if e.kind == "unicode":
+            text = e.text or ""
+            if len(text) >= PASTE_MIN_CHARS and paste_darwin(text, send_cmd_v=self._send_cmd_v):
+                return
             for down in (True, False):
                 ev = Q.CGEventCreateKeyboardEvent(self.source, 0, down)
-                Q.CGEventKeyboardSetUnicodeString(ev, len(e.text.encode("utf-16-le")) // 2, e.text)
+                Q.CGEventKeyboardSetUnicodeString(ev, len(text.encode("utf-16-le")) // 2, text)
                 self._post(ev, e.flags)
             time.sleep(0.004)
             return
@@ -139,6 +153,16 @@ class DryRunBackend:
 
     def __init__(self) -> None:
         self.posted: list[OSEvent] = []
+
+    def _send_cmd_v(self) -> None:
+        from .keys import KEY_CODES, MODIFIER_FLAGS
+
+        Q = self.Q
+        cmd_flag = MODIFIER_FLAGS["cmd"]
+        v_code = KEY_CODES["v"]
+        for down in (True, False):
+            ev = Q.CGEventCreateKeyboardEvent(self.source, v_code, down)
+            self._post(ev, cmd_flag)
 
     def post(self, e: OSEvent) -> None:
         self.posted.append(e)

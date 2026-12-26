@@ -11,7 +11,7 @@ from typing import Awaitable, Callable
 
 from .sources import mic_chunks, pcm_rms
 from .stt import STT
-from .vad import EnergyVAD
+from .vad import EnergyVAD, join_text
 
 RATE = 16000
 CHUNK_MS = 30
@@ -59,12 +59,16 @@ class Listener:
         self.speaking = speaking
         self.on_interrupt = on_interrupt
         self._over_speech = False
-        self._q: asyncio.Queue[tuple[bytes, int, bool]] = asyncio.Queue(maxsize=4)
+        self._carry = ""
+        self._carry_parts = 0
+        self._q: asyncio.Queue[tuple[bytes, int, bool, bool]] = asyncio.Queue(maxsize=4)
 
     def feed(self, chunk: bytes, rate: int = RATE) -> None:
         over = self.speaking()
         if self.muted() or (over and (self.on_interrupt is None or self.fallback is None)):
             self.vad.reset()
+            if self.muted():
+                self._carry, self._carry_parts = "", 0
             self.on_level(0.0)
             return
         if over != self._over_speech:
@@ -87,7 +91,7 @@ class Listener:
                 continue
             if self._q.full():
                 self._q.get_nowait()  # the newest words matter most
-            self._q.put_nowait((pcm, rate, over))
+            self._q.put_nowait((pcm, rate, over, ev.continued))
 
     async def _transcribe(self, pcm: bytes, rate: int) -> str | None:
         stt = self.pick_stt()
@@ -107,17 +111,26 @@ class Listener:
     async def transcripts(self) -> None:
         """Turn queued utterances into `on_text` calls, in order, until cancelled."""
         while True:
-            pcm, rate, over = await self._q.get()
+            item = await self._q.get()
+            pcm, rate, over = item[0], item[1], item[2]
+            continued = item[3] if len(item) > 3 else False
             if over:
+                self._carry, self._carry_parts = "", 0
                 try:
                     await self.on_interrupt((await self.fallback.transcribe(pcm, rate)).strip())
                 except Exception as exc:
                     self.on_problem(f"{type(exc).__name__}: {exc}")
                 continue
             self.on_transcribing()
-            text = await self._transcribe(pcm, rate)
+            text = (await self._transcribe(pcm, rate) or "").strip()
+            merged = join_text(self._carry, text) if self._carry else text
+            if continued and self._carry_parts < 4:
+                self._carry = merged
+                self._carry_parts += 1
+                continue
+            self._carry, self._carry_parts = "", 0
             try:
-                await self.on_text((text or "").strip())
+                await self.on_text(merged)
             except Exception as exc:
                 self.on_problem(f"{type(exc).__name__}: {exc}")
 

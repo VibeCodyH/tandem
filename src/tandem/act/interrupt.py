@@ -63,6 +63,9 @@ class UserInputMonitor:
         self.error: str | None = None
         self.travel = PointerTravel()
         self._last_ptr: tuple[float, float] | None = None
+        self.secure_desktop = False
+        self.hook_refreshes = 0
+        self._refresh_hooks = threading.Event()
         self._loop = None
         self._win_tid: int | None = None
         self._stop_r: int | None = None
@@ -275,6 +278,29 @@ class UserInputMonitor:
         self._ready.set()
         Q.CFRunLoopRun()
 
+    def request_hook_refresh(self) -> None:
+        """Ask the Windows input hook thread to atomically reinstall WH_KEYBOARD_LL."""
+        self._refresh_hooks.set()
+
+    @staticmethod
+    def _win32_desktop_is_active(u32, k32) -> bool:
+        """True when the interactive user desktop is active (False on UAC / lock screen)."""
+        import ctypes
+        from ctypes import wintypes
+
+        UOI_IO = 6
+        try:
+            hdesk = u32.GetThreadDesktop(k32.GetCurrentThreadId())
+            if not hdesk:
+                return True
+            flag = wintypes.BOOL(1)
+            needed = wintypes.DWORD(0)
+            if u32.GetUserObjectInformationW(hdesk, UOI_IO, ctypes.byref(flag), ctypes.sizeof(flag), ctypes.byref(needed)):
+                return bool(flag.value)
+        except Exception:
+            pass
+        return True
+
     # ---------------------------------------------------------------- Windows
     def _run_win32(self) -> None:
         import ctypes
@@ -325,6 +351,20 @@ class UserInputMonitor:
             u32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
             u32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
             u32.GetMessageW.restype = wintypes.BOOL
+            u32.PeekMessageW.argtypes = [
+                ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT,
+            ]
+            u32.PeekMessageW.restype = wintypes.BOOL
+            u32.MsgWaitForMultipleObjectsEx.argtypes = [
+                wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+            ]
+            u32.MsgWaitForMultipleObjectsEx.restype = wintypes.DWORD
+            u32.GetThreadDesktop.argtypes = [wintypes.DWORD]
+            u32.GetThreadDesktop.restype = wintypes.HANDLE
+            u32.GetUserObjectInformationW.argtypes = [
+                wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+            ]
+            u32.GetUserObjectInformationW.restype = wintypes.BOOL
             k32.GetCurrentThreadId.restype = wintypes.DWORD
             k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
             k32.GetModuleHandleW.restype = wintypes.HMODULE
@@ -379,9 +419,38 @@ class UserInputMonitor:
         self._win_tid = int(k32.GetCurrentThreadId())
         self._ready.set()
         msg = wintypes.MSG()
+        PM_REMOVE = 0x0001
+        WM_QUIT = 0x0012
+        QS_ALLINPUT = 0x04FF
+        MWMO_INPUTAVAILABLE = 0x0004
         try:
-            while not self._stopped.is_set() and u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                pass
+            while not self._stopped.is_set():
+                u32.MsgWaitForMultipleObjectsEx(0, None, 250, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+                quit_seen = False
+                while u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE):
+                    if msg.message == WM_QUIT:
+                        quit_seen = True
+                        break
+                if quit_seen or self._stopped.is_set():
+                    break
+                active = self._win32_desktop_is_active(u32, k32)
+                if not active and not self.secure_desktop:
+                    self.secure_desktop = True
+                    try:
+                        self.handle("secure_desktop", None, tagged=False)
+                    except BaseException:
+                        pass
+                elif active and self.secure_desktop:
+                    self.secure_desktop = False
+                    self._refresh_hooks.set()  # desktop switch can drop LL hooks
+                if self._refresh_hooks.is_set():
+                    self._refresh_hooks.clear()
+                    # Install replacement hook BEFORE unhooking old handle for zero killswitch gap.
+                    new_kh = u32.SetWindowsHookExW(WH_KEYBOARD_LL, self._win_kbd_proc, hmod, 0)
+                    if new_kh:
+                        u32.UnhookWindowsHookEx(kh)
+                        kh = new_kh
+                        self.hook_refreshes += 1
         finally:
             u32.UnhookWindowsHookEx(kh)
             u32.UnhookWindowsHookEx(mh)
