@@ -7,6 +7,8 @@ never leave someone who cannot reach the keyboard with a dead mic.
 from __future__ import annotations
 
 import asyncio
+import inspect
+import time
 from typing import Awaitable, Callable
 
 from .sources import mic_chunks, pcm_rms
@@ -32,6 +34,7 @@ class Listener:
         end_silence_ms: Callable[[], int] = lambda: 900,
         on_level: Callable[[float], None] = lambda level: None,
         on_speech_start: Callable[[], None] = lambda: None,
+        on_partial: Callable[[str, bool], Awaitable[bool | None] | bool | None] | None = None,
         on_transcribing: Callable[[], None] = lambda: None,
         on_problem: Callable[[str], None] = lambda message: None,
         mic: Callable[..., object] = mic_chunks,
@@ -40,6 +43,10 @@ class Listener:
         min_speech_ms: int = 150,
         speaking: Callable[[], bool] = lambda: False,
         on_interrupt: Callable[[str], Awaitable[None]] | None = None,
+        partial_stt: Callable[[], STT | None] | None = None,
+        urgent: Callable[[], bool] = lambda: False,
+        partial_interval_s: float = 0.25,
+        urgent_partial_interval_s: float = 0.12,
     ):
         self.pick_stt = pick_stt
         self.on_text = on_text
@@ -48,6 +55,7 @@ class Listener:
         self.end_silence_ms = end_silence_ms
         self.on_level = on_level
         self.on_speech_start = on_speech_start
+        self.on_partial = on_partial
         self.on_transcribing = on_transcribing
         self.on_problem = on_problem
         self.mic = mic
@@ -58,30 +66,68 @@ class Listener:
         # `on_interrupt` gets the words, and only from the offline model.
         self.speaking = speaking
         self.on_interrupt = on_interrupt
+        self.partial_stt = partial_stt
+        self.urgent = urgent
+        self.partial_interval_s = partial_interval_s
+        self.urgent_partial_interval_s = urgent_partial_interval_s
         self._over_speech = False
         self._carry = ""
         self._carry_parts = 0
+        self._utt_id = 0
+        self._consumed_utt = -1
+        self._last_partial_t = 0.0
+        self._partial_slot: tuple[bytes, int, bool, int] | None = None
+        self._partial_wakeup: asyncio.Event | None = None
         self._q: asyncio.Queue[tuple[bytes, int, bool, bool]] = asyncio.Queue(maxsize=4)
 
     def feed(self, chunk: bytes, rate: int = RATE) -> None:
         over = self.speaking()
         if self.muted() or (over and (self.on_interrupt is None or self.fallback is None)):
             self.vad.reset()
+            self._partial_slot = None
             if self.muted():
                 self._carry, self._carry_parts = "", 0
+                self._utt_id += 1
             self.on_level(0.0)
             return
         if over != self._over_speech:
             self.vad.reset()
+            self._partial_slot = None
+            self._utt_id += 1
             self._over_speech = over
         self.on_level(pcm_rms(chunk))
         self.vad.hangover_ms = 300 if over else self.end_silence_ms()
         for ev in self.vad.feed(chunk):
             if ev.kind == "start":
+                self._utt_id += 1
+                self._partial_slot = None
+                self._last_partial_t = 0.0
                 if not over:
                     self.on_speech_start()
                 continue
+            if ev.kind == "speech":
+                if (
+                    self.on_partial is not None
+                    and self._utt_id != self._consumed_utt
+                    and ev.pcm
+                    and len(ev.pcm) >= rate * 2 * self.min_speech_ms // 1000
+                ):
+                    now = time.monotonic()
+                    interval = self.urgent_partial_interval_s if (over or self.urgent()) else self.partial_interval_s
+                    if now - self._last_partial_t >= interval:
+                        self._last_partial_t = now
+                        # Single-flight replaceable slot: always keeps the newest audio, zero backlog.
+                        self._partial_slot = (ev.pcm, rate, over, self._utt_id)
+                        if self._partial_wakeup is not None:
+                            self._partial_wakeup.set()
+                continue
             if ev.kind != "end" or not ev.pcm:
+                continue
+            self._partial_slot = None
+            utt_id = self._utt_id
+            if not ev.continued:
+                self._utt_id += 1
+            if utt_id == self._consumed_utt:
                 continue
             tail = max(0, ev.silent_ms - TAIL_MS) * rate // 1000 * 2
             pcm = ev.pcm[: len(ev.pcm) - tail]
@@ -92,6 +138,51 @@ class Listener:
             if self._q.full():
                 self._q.get_nowait()  # the newest words matter most
             self._q.put_nowait((pcm, rate, over, ev.continued))
+
+    def _pick_partial_stt(self) -> STT | None:
+        if self.partial_stt is not None:
+            return self.partial_stt()
+        return self.fallback
+
+    async def partials(self) -> None:
+        """Single-flight streaming partial decoder for live captions and <150 ms stop/confirm."""
+        self._partial_wakeup = asyncio.Event()
+        if self._partial_slot is not None:
+            self._partial_wakeup.set()
+        while True:
+            await self._partial_wakeup.wait()
+            self._partial_wakeup.clear()
+            while self._partial_slot is not None:
+                pcm, rate, over, utt_id = self._partial_slot
+                self._partial_slot = None
+                if utt_id != self._utt_id or utt_id == self._consumed_utt:
+                    continue
+                stt = self._pick_partial_stt()
+                if stt is None or self.on_partial is None:
+                    continue
+                try:
+                    if hasattr(stt, "transcribe_partial"):
+                        text = (await stt.transcribe_partial(pcm, rate) or "").strip()
+                    else:
+                        text = (await stt.transcribe(pcm, rate) or "").strip()
+                except Exception:
+                    continue
+                if not text or utt_id != self._utt_id or utt_id == self._consumed_utt:
+                    continue
+                try:
+                    res = self.on_partial(text, over)
+                    if inspect.isawaitable(res):
+                        res = await res
+                except Exception as exc:
+                    self.on_problem(f"{type(exc).__name__}: {exc}")
+                    continue
+                if res is True:
+                    # Mid-utterance urgent command (e.g. "stop" / "no" / "confirm") already ran:
+                    # mark this utterance consumed and let VAD close naturally on silence so the
+                    # tail of the same spoken word neither re-opens VAD nor double-fires on "end".
+                    self._consumed_utt = utt_id
+                    self._partial_slot = None
+                    self._carry, self._carry_parts = "", 0
 
     async def _transcribe(self, pcm: bytes, rate: int) -> str | None:
         stt = self.pick_stt()
@@ -137,6 +228,7 @@ class Listener:
     async def run(self, *, retry_s: float = 0.5, max_retry_s: float = 10.0) -> None:
         """Listen until cancelled, reopening the microphone whenever it goes away."""
         worker = asyncio.create_task(self.transcripts())
+        partial_worker = asyncio.create_task(self.partials()) if self.on_partial is not None else None
         delay = retry_s
         try:
             while True:
@@ -148,10 +240,15 @@ class Listener:
                 except Exception as exc:
                     reason = f"microphone error: {exc}"
                 self.vad.reset()
+                self._partial_slot = None
                 self.on_level(0.0)
                 self.on_problem(f"{reason}; reconnecting")
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, max_retry_s)
         finally:
             worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
+            tasks = [worker]
+            if partial_worker is not None:
+                partial_worker.cancel()
+                tasks.append(partial_worker)
+            await asyncio.gather(*tasks, return_exceptions=True)

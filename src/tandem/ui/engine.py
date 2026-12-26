@@ -89,6 +89,7 @@ class TandemEngine(QObject):
     state_changed = Signal(str)  # Idle | Listening | Asleep | Thinking | Working | Waiting | Paused | Done | Error
     log_line = Signal(str)
     transcript_updated = Signal(str)
+    partial_transcript = Signal(str)
     mic_level = Signal(float)
     speech_started = Signal()
     overlay_target = Signal(float, float, str, str)  # gx, gy, label, hex_color
@@ -502,6 +503,71 @@ class TandemEngine(QObject):
         self._speaker.stop()
         if (self._busy or live) and not own_word:
             await self._act_on(Intent("stop"))
+
+    async def _on_partial(self, transcript: str, over: bool) -> bool:
+        """Streaming partial transcript from local CPU ASR.
+
+        - While busy or confirming: fires urgent "stop" / "no" / "confirm" mid-utterance
+          (<150 ms without waiting for end-of-speech silence), returning True to consume
+          the utterance so it never double-fires.
+        - While listening normally: shows live partial captions in the floating pill.
+        - While asleep: strictly silent (never shows or logs room speech).
+        """
+        if self._handsfree.asleep:
+            return False
+        said = clean(transcript)
+        if not said:
+            return False
+
+        live = self._live_player is not None and self._live_player.is_playing
+        spoken = self._live_said if live else self._speaker.text
+        tail = said.split()[-1:]
+
+        if self._confirm_futs:
+            intent = self._handsfree.route(transcript, busy=self._busy, confirming=True)
+            if intent.kind == "no" or (over and tail == ["no"]):
+                if over and tail == ["no"] and re.search(r"\bno\b", spoken, re.I):
+                    return False
+                self._speaker.stop()
+                self.transcript_updated.emit(transcript)
+                self.log_line.emit(f"Heard (early): {transcript!r}")
+                await self._act_on(Intent("no"))
+                return True
+            if intent.kind == "yes" or (over and tail == ["confirm"]):
+                if over and re.search(r"\bconfirm\b", spoken, re.I):
+                    return False
+                self._speaker.stop()
+                self.transcript_updated.emit(transcript)
+                self.log_line.emit(f"Heard (early): {transcript!r}")
+                await self._act_on(Intent("yes"))
+                return True
+            if intent.kind == "stop" or (over and tail == ["stop"]):
+                if over and re.search(r"\bstop\b", spoken, re.I):
+                    return False
+                self._speaker.stop()
+                self.transcript_updated.emit(transcript)
+                self.log_line.emit(f"Heard (early): {transcript!r}")
+                await self._act_on(Intent("stop"))
+                return True
+            return False
+
+        if self._busy or live:
+            # Never match trailing "stop" inside ordinary room chatter when Tandem isn't talking.
+            intent = self._handsfree.route(transcript, busy=True, confirming=False)
+            is_stop = intent.kind == "stop" or (over and tail == ["stop"])
+            if not is_stop:
+                return False
+            if over and re.search(r"\bstop\b", spoken, re.I):
+                return False
+            self._speaker.stop()
+            self.transcript_updated.emit(transcript)
+            self.log_line.emit(f"Heard (early): {transcript!r}")
+            await self._act_on(Intent("stop"))
+            return True
+
+        if not over:
+            self.partial_transcript.emit(transcript)
+        return False
 
     async def _act_on(self, intent: Intent) -> None:
         kind = intent.kind
@@ -1063,6 +1129,8 @@ class TandemEngine(QObject):
             end_silence_ms=end_silence_ms,
             on_level=self.mic_level.emit,
             on_speech_start=speech_start,
+            on_partial=self._on_partial if local is not None else None,
+            urgent=lambda: self._busy or bool(self._confirm_futs),
             on_transcribing=transcribing,
             on_problem=problem,
         )
@@ -1090,6 +1158,8 @@ class TandemEngine(QObject):
             fallback=local,
             speaking=lambda: voice_playing() or self._speaker.speaking,
             on_interrupt=self._on_interrupt,
+            on_partial=self._on_partial if local is not None else None,
+            urgent=lambda: True,
             end_silence_ms=lambda: 450,
             on_problem=self.log_line.emit,
         )

@@ -3,10 +3,13 @@ what live mode would post."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
-from ..commands import Command
 from .keys import KEY_CODES, MODIFIERS, flags_for
 from .mapping import Mapping, route_drag_points
+
+if TYPE_CHECKING:
+    from ..commands import Command
 
 
 @dataclass

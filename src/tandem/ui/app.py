@@ -826,12 +826,32 @@ class SettingsDialog(QDialog):
 
         t_log = QWidget()
         llay = QVBoxLayout(t_log)
-        log_view = QPlainTextEdit()
-        log_view.setReadOnly(True)
-        log_view.setAccessibleName("Log and system check")
-        log_view.setAccessibleDescription("Recent Tandem activity, system check, displays and API key status.")
-        log_view.setPlainText("\n".join(log_history or []) + "\n\n" + self._build_doctor_summary())
-        llay.addWidget(log_view)
+        llay.setSpacing(8)
+        perm_head = QHBoxLayout()
+        perm_title = QLabel("System Permissions")
+        perm_title.setStyleSheet("font-weight: 700;")
+        perm_head.addWidget(perm_title)
+        perm_head.addStretch()
+        self.refresh_perms_btn = QPushButton("Refresh")
+        self.refresh_perms_btn.setAccessibleName("Refresh system permissions")
+        self.refresh_perms_btn.setAccessibleDescription("Re-check Screen Recording, Accessibility, Input Monitoring and Microphone.")
+        self.refresh_perms_btn.clicked.connect(self._refresh_doctor_tab)
+        perm_head.addWidget(self.refresh_perms_btn)
+        llay.addLayout(perm_head)
+
+        self._perm_container = QWidget()
+        self._perm_layout = QVBoxLayout(self._perm_container)
+        self._perm_layout.setContentsMargins(0, 0, 0, 0)
+        self._perm_layout.setSpacing(4)
+        llay.addWidget(self._perm_container)
+
+        self._log_history_snap = list(log_history or [])
+        self._log_view = QPlainTextEdit()
+        self._log_view.setReadOnly(True)
+        self._log_view.setAccessibleName("Log and system check")
+        self._log_view.setAccessibleDescription("Recent Tandem activity, system check, displays and API key status.")
+        llay.addWidget(self._log_view, stretch=1)
+        self._refresh_doctor_tab()
         tabs.addTab(t_log, "Log & Doctor")
 
         btns = QHBoxLayout()
@@ -843,6 +863,46 @@ class SettingsDialog(QDialog):
         btns.addWidget(cancel_btn)
         btns.addWidget(save_btn)
         layout.addLayout(btns)
+
+    def _refresh_doctor_tab(self) -> None:
+        import html
+
+        from ..permissions import inspect_permissions, open_permission_settings
+
+        while self._perm_layout.count():
+            item = self._perm_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        for perm in inspect_permissions():
+            row_w = QWidget()
+            r_lay = QHBoxLayout(row_w)
+            r_lay.setContentsMargins(0, 0, 0, 0)
+            r_lay.setSpacing(8)
+            color = "#f87171" if perm.needs_attention else "#34d399"
+            lbl = QLabel(f"<b>{html.escape(perm.label)}:</b> <span style='color:{color}'>{html.escape(perm.status)}</span>")
+            lbl.setToolTip(perm.detail)
+            lbl.setAccessibleName(f"{perm.label}: {perm.status}")
+            lbl.setAccessibleDescription(perm.detail)
+            r_lay.addWidget(lbl, stretch=1)
+            if perm.settings_url:
+                btn = QPushButton("Open Settings…")
+                btn.setAccessibleName(f"Open {perm.label} settings")
+                btn.setAccessibleDescription(f"Opens System Settings for {perm.label}.")
+                btn.clicked.connect(lambda _c=False, u=perm.settings_url: open_permission_settings(u))
+                r_lay.addWidget(btn)
+            if perm.reset_cmd and perm.needs_attention:
+                cp = QPushButton("Copy reset cmd")
+                cp.setAccessibleName(f"Copy reset command for {perm.label}")
+                cp.setAccessibleDescription(f"Copies '{perm.reset_cmd}' to the clipboard.")
+                cp.clicked.connect(
+                    lambda _c=False, cmd=perm.reset_cmd: QApplication.clipboard().setText(cmd)
+                )
+                r_lay.addWidget(cp)
+            self._perm_layout.addWidget(row_w)
+
+        self._log_view.setPlainText("\n".join(self._log_history_snap) + "\n\n" + self._build_doctor_summary())
 
     def _build_doctor_summary(self) -> str:
         from ..cli import _perm_checks
@@ -1397,6 +1457,7 @@ class TandemWindow(QWidget):
         self.engine.state_changed.connect(self._on_state)
         self.engine.log_line.connect(self._on_log)
         self.engine.transcript_updated.connect(self._on_transcript)
+        self.engine.partial_transcript.connect(self._on_partial_transcript)
         self.engine.mic_level.connect(self._on_mic_level)
         self.engine.speech_started.connect(self._on_speech_started)
         self.engine.overlay_target.connect(lambda gx, gy, lbl, col: self.overlay.show_target(gx, gy, lbl, color=col))
@@ -1583,6 +1644,11 @@ class TandemWindow(QWidget):
     def _on_transcript(self, text: str) -> None:
         self.input_edit.clear()
         self._set_substatus(f"Heard: {text}", persist=True)
+
+    def _on_partial_transcript(self, text: str) -> None:
+        clean_t = (text or "").strip()
+        if clean_t:
+            self._set_substatus(f"Hearing: {clean_t}…", persist=False)
 
     def _on_log(self, line: str) -> None:
         self._log_history.append(line)
