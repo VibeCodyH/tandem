@@ -246,6 +246,235 @@ def scroll_to(element: object, *, _platform: str | None = None) -> bool:
     return _linux_scroll_to(element.ref)
 
 
+def focused_selection_info():
+    """Return privacy-safe `SelectionInfo` for the currently focused control, or None.
+
+    Never reads or returns raw text characters and always skips password fields.
+    """
+    from ..brain.verify import SelectionInfo
+
+    if sys.platform == "darwin":
+        try:
+            import ApplicationServices as AS
+
+            system = AS.AXUIElementCreateSystemWide()
+            err, elem = AS.AXUIElementCopyAttributeValue(system, "AXFocusedUIElement", None)
+            if err != 0 or elem is None:
+                return None
+            role = str(_attr(AS, elem, "AXRole") or "")
+            subrole = str(_attr(AS, elem, "AXSubrole") or "")
+            if role == "AXSecureTextField" or subrole == "AXSecureTextField":
+                return SelectionInfo(is_password=True)
+            n_chars = _attr(AS, elem, "AXNumberOfCharacters")
+            text_len = int(n_chars) if isinstance(n_chars, int) else 0
+            sel_len = 0
+            rng = _attr(AS, elem, "AXSelectedTextRange")
+            if rng is not None:
+                try:
+                    ok, cf_range = AS.AXValueGetValue(rng, AS.kAXValueCFRangeType, None)
+                    if ok and cf_range.length > 0:
+                        sel_len = int(cf_range.length)
+                except Exception:
+                    pass
+            return SelectionInfo(
+                has_selection=sel_len > 0,
+                selection_len=sel_len,
+                text_len=text_len,
+                is_multiline=(role == "AXTextArea"),
+            )
+        except Exception:
+            return None
+
+    if sys.platform == "win32":
+        try:
+            from .uia_win32 import _get_pattern, _make_uia, _prop
+
+            uia = _make_uia()
+            elem = uia.GetFocusedElement()
+            if elem is None:
+                return None
+            if bool(_prop(elem, "CurrentIsPassword", False)):
+                return SelectionInfo(is_password=True)
+            cid = _prop(elem, "CurrentControlType")
+            is_multiline = False
+            text_len = 0
+            sel_len = 0
+            # UIA_TextPatternId = 10014
+            tp = _get_pattern(elem, 10014)
+            if tp is not None:
+                try:
+                    sels = tp.GetSelection()
+                    if sels and sels.Length > 0:
+                        r = sels.GetElement(0)
+                        txt = r.GetText(4096) or ""
+                        sel_len = len(txt)
+                except Exception:
+                    pass
+                try:
+                    doc = tp.DocumentRange
+                    if doc is not None:
+                        dt = doc.GetText(4096) or ""
+                        text_len = len(dt)
+                        is_multiline = "\n" in dt or cid == 50030
+                except Exception:
+                    pass
+            return SelectionInfo(
+                has_selection=sel_len > 0,
+                selection_len=sel_len,
+                text_len=text_len,
+                is_multiline=is_multiline,
+            )
+        except Exception:
+            return None
+
+    # Linux AT-SPI2
+    try:
+        from ..capture.displays import active_window_info
+        from .atspi import _atspi, _find_frame, _lock, _match
+
+        win = active_window_info()
+        if win is None:
+            return None
+        A = _atspi()
+        with _lock:
+            frame = _find_frame(A, win)
+            if frame is None or frame.get_collection_iface() is None:
+                return None
+            focused = _match(A, frame, [], [], 5, ("FOCUSED",))
+            if not focused:
+                return None
+            node = focused[0]
+            role = node.get_role()
+            if role == A.Role.PASSWORD_TEXT:
+                return SelectionInfo(is_password=True)
+            ti = node.get_text_iface()
+            if ti is None:
+                return None
+            text_len = int(ti.get_character_count() or 0)
+            sel_len = 0
+            n_sel = int(ti.get_n_selections() or 0)
+            if n_sel > 0:
+                rng = ti.get_selection(0)
+                if rng is not None and rng.end_offset > rng.start_offset:
+                    sel_len = int(rng.end_offset - rng.start_offset)
+            states = node.get_state_set()
+            is_multiline = bool(states.contains(A.StateType.MULTI_LINE))
+            return SelectionInfo(
+                has_selection=sel_len > 0,
+                selection_len=sel_len,
+                text_len=text_len,
+                is_multiline=is_multiline,
+            )
+    except Exception:
+        return None
+
+
+def read_document_texts(win=None, *, max_nodes: int = 3000, budget_s: float = 0.4) -> list[str]:
+    """Walk the active window's AX tree (including static/offscreen text, skipping
+    passwords) for background prompt-injection scanning. Always fails soft to []."""
+    import time
+
+    from ..capture.displays import active_window_info
+
+    win = win or active_window_info()
+    if win is None:
+        return []
+    deadline = time.monotonic() + budget_s
+    out: list[str] = []
+
+    if sys.platform == "darwin":
+        try:
+            import ApplicationServices as AS
+            from collections import deque
+
+            from .ax_darwin import _find_window_elem
+
+            root = _find_window_elem(AS, win)
+            if root is None:
+                return []
+            q = deque([root])
+            visited = 0
+            while q and visited < max_nodes and time.monotonic() < deadline:
+                el = q.popleft()
+                visited += 1
+                role = str(_attr(AS, el, "AXRole") or "")
+                if role == "AXSecureTextField":
+                    continue
+                for attr in ("AXTitle", "AXDescription", "AXValue"):
+                    if attr == "AXValue" and role in {"AXTextField", "AXSearchField", "AXComboBox"}:
+                        continue
+                    v = _attr(AS, el, attr)
+                    if isinstance(v, str) and len(v.strip()) >= 12:
+                        out.append(v[:400])
+                children = _attr(AS, el, "AXChildren")
+                if children:
+                    q.extend(c for c in children if c is not None)
+        except Exception:
+            pass
+        return out
+
+    if sys.platform == "win32":
+        try:
+            from collections import deque
+
+            from .uia_win32 import _iter_children, _make_uia, _prop, _root_for_window
+
+            uia = _make_uia()
+            root = _root_for_window(uia, win)
+            if root is None:
+                return []
+            walker = uia.ControlViewWalker
+            q = deque([root])
+            visited = 0
+            while q and visited < max_nodes and time.monotonic() < deadline:
+                el = q.popleft()
+                visited += 1
+                if bool(_prop(el, "CurrentIsPassword", False)):
+                    continue
+                name = _prop(el, "CurrentName")
+                if isinstance(name, str) and len(name.strip()) >= 12:
+                    out.append(name[:400])
+                for child in _iter_children(walker, el):
+                    q.append(child)
+        except Exception:
+            pass
+        return out
+
+    # Linux AT-SPI2
+    try:
+        from .atspi import _atspi, _children, _find_frame, _lock
+
+        A = _atspi()
+        with _lock:
+            frame = _find_frame(A, win)
+            if frame is None:
+                return []
+            stack = [frame]
+            visited = 0
+            while stack and visited < max_nodes and time.monotonic() < deadline:
+                node = stack.pop()
+                visited += 1
+                try:
+                    if node.get_role() == A.Role.PASSWORD_TEXT:
+                        continue
+                    for getter in (node.get_name, node.get_description):
+                        s = (getter() or "").strip()
+                        if len(s) >= 12:
+                            out.append(s[:400])
+                    if node.get_role() in (A.Role.STATIC, A.Role.PARAGRAPH, A.Role.LABEL, A.Role.DOCUMENT_WEB):
+                        ti = node.get_text_iface()
+                        if ti is not None:
+                            n_ch = min(400, int(ti.get_character_count() or 0))
+                            if n_ch >= 12:
+                                out.append(ti.get_text(0, n_ch))
+                    stack.extend(_children(node))
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return out
+
+
 def is_trusted() -> bool:
     if sys.platform == "win32":
         from .uia_win32 import is_available as _uia_available

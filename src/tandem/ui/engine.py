@@ -20,10 +20,11 @@ from ..act import DryRunBackend, make_live_backend
 from ..act import ax as ax_actions
 from ..act.events import HeldState, OSEvent, plan_events
 from ..act.aim import aim, intended_control
-from ..act.ax import active_window, element_chain, query_actionable_elements
+from ..act.ax import active_window, element_chain, focused_selection_info, query_actionable_elements, read_document_texts
 from ..act.executor import Executor, Stoppable, Stopped
 from ..act.interrupt import UserInputMonitor
 from ..act.mapping import Mapping
+from ..act.ocr import read_window_ocr
 from ..audio.agc import AdaptiveAGC
 from ..audio.echo import EchoCanceller
 from ..audio.listener import Listener
@@ -33,6 +34,7 @@ from ..audio.vad import EnergyVAD
 from ..audio.wakeword import WakeWordDetector
 from ..brain import Brain, BrainConfig
 from ..brain.controls import Controls
+from ..brain.route import classify_intent_mode
 from ..capture.backends import make_backend
 from ..capture.capturer import Capturer
 from ..capture.displays import active_window_info, cursor_position, focus_last_window, pick_display
@@ -142,7 +144,10 @@ class TandemEngine(QObject):
         self._last_intent: Intent | None = None  # what "again" does, unless the last command was a click
         self._last_plan: Plan | None = None  # that click
         self._marks = Marks(large=bool(self.prefs.get("large_ui")))
-        self._pointing = Pointing(self._marks.show)
+        self._pointing = Pointing(
+            self._marks.show,
+            ocr_read=lambda: read_window_ocr(incognito_shield=bool(self.prefs.get("incognito_shield", True))),
+        )
         self._scroll_speed: int | None = None  # index into SCROLL_SPEEDS while scrolling
         self._typed: list[int] = []  # characters in each thing we typed into the window below
         self._typed_pid = 0
@@ -1131,6 +1136,8 @@ class TandemEngine(QObject):
                 if msg.startswith("say: "):
                     self._announce(msg[5:].strip().strip('"'))
 
+            provider_vendor = split_spec(cfg.provider)[0]
+            local_vlm = provider_vendor in {"openai-compatible", "ollama", "lmstudio", "vllm"}
             brain = Brain(
                 provider=provider,
                 decider=decider,
@@ -1147,6 +1154,8 @@ class TandemEngine(QObject):
                 active_window=active_window,
                 user_idle=(self._monitor.idle_for if self._monitor else None),
                 controls=Controls(),
+                selection_info=focused_selection_info if live_mode else None,
+                document_texts=read_document_texts,
                 config=BrainConfig(
                     max_turns=cfg.turns_for(live_mode),
                     max_seconds=cfg.seconds_for(live_mode),
@@ -1156,10 +1165,21 @@ class TandemEngine(QObject):
                     coordinate_space=cfg.coordinate_space,
                     tool_calls=cfg.tool_calls,
                     incognito_shield=bool(self.prefs.get("incognito_shield", cfg.incognito_shield)),
+                    skip_image_when_clear=local_vlm,
                     dry_run=dry_run,
                     show_events=False,
                 ),
             )
+            route = classify_intent_mode(text)
+            if route.mode == "answer":
+                brain.hints.append(
+                    "The user is asking a read-only question about what is on screen. "
+                    "Answer briefly with say and finish with done; avoid mutating clicks unless needed."
+                )
+            elif route.mode == "show":
+                brain.hints.append(
+                    f"Show-Me mode: locate {route.target!r} and tell the user where it is with say and done. Do NOT click it."
+                )
             self._active_brain = brain
             res = await brain.run(text)
             summary = res.summary or res.error or res.status

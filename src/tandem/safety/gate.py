@@ -25,6 +25,8 @@ from ..decide.base import Answer, Decider
 from ..decide.local import LocalDecider
 from ..open_target import validate_open_url
 from ..types import Frame
+from typing import Iterable
+
 from .shield import (
     HIGH_RISK_PATTERN,
     is_send_on_enter_window,
@@ -123,6 +125,7 @@ class SafetyGate:
         self.confirm = confirm
         self.live = live
         self.held: set[str] = set()
+        self.tainted: bool = False  # sticky document-level prompt-injection taint
 
     @staticmethod
     def _window_from_context(context: str) -> str | None:
@@ -191,6 +194,8 @@ class SafetyGate:
         v = self.rule_check(cmd, window=self._window_from_context(context))
         if v is not None and v.action == "deny":
             return v
+        if self.tainted and (v is None or v.action == "allow") and cmd.verb in (CHECK_VERBS | {"open", "hold"}):
+            return Verdict("confirm", "active document contains suspected prompt injection")
         if v is None and self.needs_risk_check(cmd):
             score, ms, backend = await self.risk(cmd, frame, context)
             if score is not None and score >= self.threshold:
