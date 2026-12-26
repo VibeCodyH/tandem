@@ -219,6 +219,59 @@ class UserInputMonitor:
                     setattr(self, fd_attr, None)
 
     # ------------------------------------------------------------------ macOS
+    def _install_darwin_system_observers(self, *, _appkit=None, _foundation=None):
+        """Subscribe to macOS sleep, lock/resign, screen-sleep, and display changes.
+
+        Returns a cleanup callback. Always fails soft when AppKit is absent.
+        """
+        try:
+            AppKit = _appkit
+            Foundation = _foundation
+            if AppKit is None:
+                import AppKit  # type: ignore[no-redef]
+            if Foundation is None:
+                import Foundation  # type: ignore[no-redef]
+        except Exception:
+            return lambda: None
+
+        tokens: list[tuple[object, object]] = []
+
+        def _on_system_event(_note) -> None:
+            try:
+                self.handle("system_pause", None, tagged=False)
+            except BaseException:
+                pass
+
+        try:
+            ws = AppKit.NSWorkspace.sharedWorkspace()
+            ws_nc = ws.notificationCenter()
+            for attr in (
+                "NSWorkspaceWillSleepNotification",
+                "NSWorkspaceSessionDidResignActiveNotification",
+                "NSWorkspaceScreensDidSleepNotification",
+            ):
+                name = getattr(AppKit, attr, None)
+                if name is not None:
+                    tok = ws_nc.addObserverForName_object_queue_usingBlock_(name, None, None, _on_system_event)
+                    tokens.append((ws_nc, tok))
+            default_nc = Foundation.NSNotificationCenter.defaultCenter()
+            disp_name = getattr(AppKit, "NSApplicationDidChangeScreenParametersNotification", None)
+            if disp_name is not None:
+                tok = default_nc.addObserverForName_object_queue_usingBlock_(disp_name, None, None, _on_system_event)
+                tokens.append((default_nc, tok))
+        except Exception:
+            pass
+
+        def cleanup() -> None:
+            for nc, tok in tokens:
+                try:
+                    nc.removeObserver_(tok)
+                except Exception:
+                    pass
+            tokens.clear()
+
+        return cleanup
+
     def _run_darwin(self) -> None:
         try:
             import Quartz as Q
@@ -275,8 +328,12 @@ class UserInputMonitor:
         self._loop = Q.CFRunLoopGetCurrent()
         Q.CFRunLoopAddSource(self._loop, src, Q.kCFRunLoopCommonModes)
         Q.CGEventTapEnable(tap, True)
+        cleanup_observers = self._install_darwin_system_observers()
         self._ready.set()
-        Q.CFRunLoopRun()
+        try:
+            Q.CFRunLoopRun()
+        finally:
+            cleanup_observers()
 
     def request_hook_refresh(self) -> None:
         """Ask the Windows input hook thread to atomically reinstall WH_KEYBOARD_LL."""

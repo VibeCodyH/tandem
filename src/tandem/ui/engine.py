@@ -116,6 +116,8 @@ class TandemEngine(QObject):
         self._active_task: asyncio.Task | None = None
         self._voice_task: asyncio.Task | None = None
         self._live_task: asyncio.Task | None = None
+        self._fetch_task: asyncio.Task | None = None
+        self._fetch_gen: int = 0
         self._capturer: Capturer | None = None
         self._confirm_futs: dict[str, asyncio.Future] = {}
         self._active_brain: Brain | None = None
@@ -266,18 +268,31 @@ class TandemEngine(QObject):
         asyncio.run_coroutine_threadsafe(self._stop_all_coro(), self._loop)
 
     def fetch_models(self) -> None:
-        asyncio.run_coroutine_threadsafe(self._fetch_models_coro(), self._loop)
+        """Single-flight model discovery: cancels any stale in-flight probe."""
+        def _launch() -> None:
+            self._fetch_gen += 1
+            gen = self._fetch_gen
+            if self._fetch_task is not None and not self._fetch_task.done():
+                self._fetch_task.cancel()
+            self._fetch_task = asyncio.create_task(self._fetch_models_coro(gen))
 
-    async def _fetch_models_coro(self) -> None:
+        self._loop.call_soon_threadsafe(_launch)
+
+    async def _fetch_models_coro(self, gen: int) -> None:
         from ..providers.discovery import discover_models
 
         try:
             cfg = self._make_config()
             found = await discover_models(cfg)
+            if gen != self._fetch_gen:
+                return  # superseded by a newer settings change
             self.models_discovered.emit(found["planner"], found["live"])
             self.log_line.emit(f"Loaded {len(found['planner'])} models from your configured providers")
+        except asyncio.CancelledError:
+            return
         except Exception as exc:
-            self.log_line.emit(f"Model fetch failed: {exc}")
+            if gen == self._fetch_gen:
+                self.log_line.emit(f"Model fetch failed: {exc}")
 
     def reply_confirm(self, confirm_id: str, approved: bool) -> None:
         def _resolve() -> None:
@@ -332,7 +347,7 @@ class TandemEngine(QObject):
         self._handsfree.dictating = False
         self._resolve_confirms(False)
 
-        for attr in ("_active_task", "_voice_task", "_live_task"):
+        for attr in ("_active_task", "_voice_task", "_live_task", "_fetch_task"):
             t = getattr(self, attr)
             if t is not None and not t.done():
                 t.cancel()

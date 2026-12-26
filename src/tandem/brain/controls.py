@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 import os
+import threading
 from typing import Callable
 
 from ..act.atspi import Reading, Target, read_window, still_there
@@ -34,10 +35,15 @@ class Controls:
     listed: dict[int, Target] = field(default_factory=dict)
     left_out: int = 0
     _silent: dict[int, int] = field(default_factory=dict)  # pid -> readings with nothing in them
+    _gen: int = 0
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def look(self, frame: Frame, *, incognito_shield: bool = True) -> dict[int, Spot]:
         """Number what can be used in the active window and seen in `frame`."""
-        self.listed, self.left_out = {}, 0
+        with self._lock:
+            self._gen += 1
+            my_gen = self._gen
+            self.listed, self.left_out = {}, 0
         win = self.window()
         if win is None or win.pid == os.getpid():  # Tandem's own window is not what the task is about
             return {}
@@ -49,12 +55,17 @@ class Controls:
         self._silent[win.pid] = 0 if found else self._silent.get(win.pid, 0) + 1
         m = Mapping.for_frame(frame)
         usable = [t for t in found if (t.name or t.role in FIELD_ROLES) and m.to_shot(*t.center) is not None]
+        left_out = 0
         if len(usable) > MAX_LISTED:
             first = sorted(range(len(usable)), key=lambda i: usable[i].role in CONTENT_ROLES)[:MAX_LISTED]
-            self.left_out = len(usable) - MAX_LISTED
+            left_out = len(usable) - MAX_LISTED
             usable = [usable[i] for i in sorted(first)]
-        self.listed = dict(enumerate(usable, 1))
-        return {n: self._spot(t, m) for n, t in self.listed.items()}
+        listed = dict(enumerate(usable, 1))
+        with self._lock:
+            if my_gen == self._gen:
+                self.listed = listed
+                self.left_out = left_out
+        return {n: self._spot(t, m) for n, t in listed.items()}
 
     @staticmethod
     def _spot(t: Target, m: Mapping) -> Spot:
