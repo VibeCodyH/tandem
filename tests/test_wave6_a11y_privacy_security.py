@@ -595,35 +595,36 @@ def test_loopback_aware_http_read_timeout():
 
 def test_mcp_observation_id_single_use_ttl_and_stop_invalidation():
     s = Session(Config(provider="fake", decider="fake"))
+    s.capture = SimpleNamespace(stop=lambda: None)
     buf = BytesIO()
     Image.new("RGB", (128, 96), "white").save(buf, "JPEG")
     s.ring.push(Frame(buf.getvalue(), 128, 96, 0.0, seq=1))
 
     async def run():
-        obs = await s.call("observe")
-        oid = obs["observation_id"]
-        assert oid.startswith("obs_")
-        # 1. Valid single-use token succeeds
-        res = await s.call("act", lines=["click 10 10"], observation_id=oid)
-        assert res and "simulated" in res[0]
-        # 2. Replaying the same token is rejected!
-        with pytest.raises(ValueError, match="observation_id"):
-            await s.call("act", lines=["click 10 10"], observation_id=oid)
-        # 3. Stop invalidates any issued token
-        obs2 = await s.call("observe")
-        await s.call("stop")
-        with pytest.raises(ValueError, match="observation_id"):
-            await s.call("act", lines=["click 10 10"], observation_id=obs2["observation_id"])
-        # 4. Expired token (>30s) is rejected
-        obs3 = await s.call("observe")
-        s._observation = (obs3["observation_id"], s.clock.now() - OBSERVATION_TTL_S - 1.0)
-        with pytest.raises(ValueError, match="observation_id"):
-            await s.call("act", lines=["click 10 10"], observation_id=obs3["observation_id"])
+        try:
+            obs = await s.call("observe")
+            oid = obs["observation_id"]
+            assert oid.startswith("obs_")
+            # 1. Valid single-use token succeeds
+            res = await s.call("act", lines=["click 10 10"], observation_id=oid)
+            assert res and "simulated" in res[0]
+            # 2. Replaying the same token is rejected!
+            with pytest.raises(ValueError, match="observation_id"):
+                await s.call("act", lines=["click 10 10"], observation_id=oid)
+            # 3. Stop invalidates any issued token
+            obs2 = await s.call("observe")
+            await s.call("stop")
+            with pytest.raises(ValueError, match="observation_id"):
+                await s.call("act", lines=["click 10 10"], observation_id=obs2["observation_id"])
+            # 4. Expired token (>30s) is rejected
+            obs3 = await s.call("observe")
+            s._observation = (obs3["observation_id"], s.clock.now() - OBSERVATION_TTL_S - 1.0)
+            with pytest.raises(ValueError, match="observation_id"):
+                await s.call("act", lines=["click 10 10"], observation_id=obs3["observation_id"])
+        finally:
+            await s.close()
 
-    try:
-        asyncio.run(run())
-    finally:
-        s.tasks.close()
+    asyncio.run(run())
 
 
 # ----------------------------------------- 7. UI Settings & QuietWatch Engine Wiring
