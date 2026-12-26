@@ -3,6 +3,7 @@ over a unix socket, the frame guard and the session wiring. No TCP, no model."""
 
 import asyncio
 import json
+import sys
 from contextlib import asynccontextmanager
 from io import BytesIO
 from tempfile import TemporaryDirectory
@@ -10,8 +11,8 @@ from tempfile import TemporaryDirectory
 import msgpack
 import pytest
 from PIL import Image
-from websockets.asyncio.client import unix_connect
-from websockets.asyncio.server import unix_serve
+from websockets.asyncio.client import connect, unix_connect
+from websockets.asyncio.server import serve, unix_serve
 
 from tandem.act.executor import Executor
 from tandem.act.quartz import DryRunBackend
@@ -109,10 +110,32 @@ class FakeDexter:
 @asynccontextmanager
 async def dexter(steps, **kw):
     fake = FakeDexter(steps, **kw)
+    if sys.platform == "win32":
+        async with serve(fake.handler, "127.0.0.1", 0) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            yield fake, (lambda url: connect(f"ws://127.0.0.1:{port}/ws", proxy=None))
+        return
     with TemporaryDirectory(dir="/tmp") as tmp:
         path = tmp + "/dx"
         async with unix_serve(fake.handler, path):
             yield fake, (lambda url: unix_connect(path, uri=url))
+
+
+@asynccontextmanager
+async def _connect_hub(hub):
+    if sys.platform == "win32":
+        async with serve(hub.websocket, "127.0.0.1", 0) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            async with connect(f"ws://127.0.0.1:{port}/v1/session", proxy=None) as ws:
+                yield ws
+        return
+    with TemporaryDirectory(dir="/tmp") as tmp:
+        path = tmp + "/ws"
+        async with (
+            unix_serve(hub.websocket, path),
+            unix_connect(path, uri="ws://localhost/v1/session") as ws,
+        ):
+            yield ws
 
 
 async def run_pointer(steps, *, guard=None, jpeg=None, dispatch_ok=True, **kw):
@@ -365,40 +388,35 @@ def test_background_point_goes_through_session_brain_and_wire_sink(monkeypatch):
 
     async def run():
         hub = Hub(Config(provider="fake", decider="fake", stt="fake:search"))
-        with TemporaryDirectory(dir="/tmp") as tmp:
-            path = tmp + "/ws"
-            async with (
-                unix_serve(hub.websocket, path),
-                unix_connect(path, uri="ws://localhost/v1/session") as ws,
-            ):
-                await send(ws, "session.create", mode="background", modes=["dry-run", "background"],
-                           target_app="FixtureApp")
-                async with asyncio.timeout(3):
-                    while json.loads(await ws.recv())["type"] != "session.created":
-                        pass
-                await ws.send(HEADER.pack(1, 0.5, 17) + masked_jpeg())
-                s = next(iter(hub.sessions))
-                await s.ring.wait_first()
-                assert s.target_app == "FixtureApp" and s.mode == "background"
-                work = asyncio.create_task(s.call("act", lines=['point "Click the Search button"']))
-                sent, safety = [], 0
-                async with asyncio.timeout(5):
-                    while not work.done():
-                        try:
-                            event = json.loads(await asyncio.wait_for(ws.recv(), 0.2))
-                        except TimeoutError:
-                            continue
-                        data = event["data"]
-                        if event["type"] == "computer.safety.started":
-                            safety += 1
-                        elif event["type"] == "confirm.request":
-                            await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=True)
-                        elif event["type"] == "computer.commands":
-                            item = data["cmds"][0]
-                            sent.append((item["line"], item["mode"], item.get("target")))
-                            await send(ws, "computer.command.results",
-                                       results=[dict(cmd_id=item["cmd_id"], at=1, ok=True, error="")])
-                return await work, sent, safety
+        async with _connect_hub(hub) as ws:
+            await send(ws, "session.create", mode="background", modes=["dry-run", "background"],
+                       target_app="FixtureApp")
+            async with asyncio.timeout(3):
+                while json.loads(await ws.recv())["type"] != "session.created":
+                    pass
+            await ws.send(HEADER.pack(1, 0.5, 17) + masked_jpeg())
+            s = next(iter(hub.sessions))
+            await s.ring.wait_first()
+            assert s.target_app == "FixtureApp" and s.mode == "background"
+            work = asyncio.create_task(s.call("act", lines=['point "Click the Search button"']))
+            sent, safety = [], 0
+            async with asyncio.timeout(5):
+                while not work.done():
+                    try:
+                        event = json.loads(await asyncio.wait_for(ws.recv(), 0.2))
+                    except TimeoutError:
+                        continue
+                    data = event["data"]
+                    if event["type"] == "computer.safety.started":
+                        safety += 1
+                    elif event["type"] == "confirm.request":
+                        await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=True)
+                    elif event["type"] == "computer.commands":
+                        item = data["cmds"][0]
+                        sent.append((item["line"], item["mode"], item.get("target")))
+                        await send(ws, "computer.command.results",
+                                   results=[dict(cmd_id=item["cmd_id"], at=1, ok=True, error="")])
+            return await work, sent, safety
 
     confirmed, sent, safety = asyncio.run(run())
     assert [(line, mode) for line, mode, _ in sent] == [("move 150 100", "background"), ("click 200 150", "background")]

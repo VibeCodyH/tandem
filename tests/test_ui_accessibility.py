@@ -39,6 +39,14 @@ def _desc(widget):
     return _iface(widget).text(QAccessible.Text.Description)
 
 
+def _font_px(widget):
+    """Rendered font size in px; QFontInfo returns -1 under Windows offscreen Qt."""
+    for px in (widget.fontInfo().pixelSize(), widget.font().pixelSize()):
+        if px > 0:
+            return px
+    return widget.fontMetrics().height()
+
+
 @pytest.fixture(scope="module")
 def qapp():
     app = QApplication.instance() or QApplication([])
@@ -251,7 +259,7 @@ def test_large_ui_scales_pill_and_targets(win):
     QApplication.processEvents()
     for btn in (win.confirm_no_btn, win.confirm_yes_btn):
         assert _iface(btn).rect().height() >= 44
-    assert win.input_edit.fontInfo().pixelSize() >= round(14 * 1.6) - 1
+    assert _font_px(win.input_edit) >= round(14 * 1.6) - 1
 
 
 def test_normal_size_targets_meet_minimums(win):
@@ -280,7 +288,7 @@ def test_transient_status_still_clears(win):
 
 
 def test_status_text_size_wrap_and_no_truncation(win):
-    assert win.sub_lbl.fontInfo().pixelSize() >= 13
+    assert _font_px(win.sub_lbl) >= 13
     assert win.sub_lbl.wordWrap()
     long = "The quick brown fox jumps over the lazy dog while Tandem keeps listening carefully"
     win._set_substatus(long, persist=True)
