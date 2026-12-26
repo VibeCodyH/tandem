@@ -92,11 +92,21 @@ def element_chain(gx: float, gy: float, depth: int = 4) -> list[AXElement]:
         return []
     try:
         system = AS.AXUIElementCreateSystemWide()
+        if hasattr(AS, "AXUIElementSetMessagingTimeout"):
+            try:
+                AS.AXUIElementSetMessagingTimeout(system, 0.2)
+            except Exception:
+                pass
         err, elem = AS.AXUIElementCopyElementAtPosition(system, gx, gy, None)
     except Exception:
         return []
     if err != 0 or elem is None:
         return []
+    if hasattr(AS, "AXUIElementSetMessagingTimeout"):
+        try:
+            AS.AXUIElementSetMessagingTimeout(elem, 0.2)
+        except Exception:
+            pass
     chain = [_describe_darwin(AS, elem)]
     cur = elem
     for _ in range(depth):

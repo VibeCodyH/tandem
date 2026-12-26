@@ -130,7 +130,21 @@ class SCKBackend:
         sc_display = next((d for d in content.displays() if int(d.displayID()) == display.display_id), None)
         if sc_display is None:
             raise CaptureError(f"display {display.display_id} not shareable")
-        apps = [a for a in content.applications() if a.bundleIdentifier() in self.exclude]
+        my_pid = os.getpid()
+        apps = []
+        seen_self = False
+        for a in content.applications():
+            pid = int(a.processID()) if hasattr(a, "processID") else -1
+            if pid == my_pid:
+                seen_self = True
+                apps.append(a)
+            elif a.bundleIdentifier() in self.exclude:
+                apps.append(a)
+        if not seen_self:
+            cur = getattr(content, "currentProcess", None)
+            own = cur() if callable(cur) else cur
+            if own is not None:
+                apps.append(own)
         self._filter = SCK.SCContentFilter.alloc().initWithDisplay_excludingApplications_exceptingWindows_(
             sc_display, apps, []
         )

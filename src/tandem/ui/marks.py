@@ -53,7 +53,9 @@ class Marks:
                 self._proc = None
 
     def _start(self) -> None:
-        env = {**os.environ, "QT_QPA_PLATFORM": "xcb", "QT_ENABLE_HIGHDPI_SCALING": "0", "QT_SCALE_FACTOR": "1"}
+        env = {**os.environ, "QT_ENABLE_HIGHDPI_SCALING": "0", "QT_SCALE_FACTOR": "1"}
+        if sys.platform.startswith("linux"):
+            env["QT_QPA_PLATFORM"] = "xcb"
         self._proc = subprocess.Popen(
             [sys.executable, "-m", "tandem.ui.marks"],
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
@@ -72,7 +74,7 @@ class Marks:
 def main() -> int:
     import threading
 
-    from .qt import QApplication, QColor, QFont, QObject, QPainter, QPen, QRectF, Qt, QtGui, QWidget, Signal
+    from .qt import QApplication, QColor, QFont, QObject, QPainter, QPen, QRectF, Qt, QtGui, QWidget, Signal, exclude_from_capture
 
     class Reader(QObject):
         got = Signal(dict)
@@ -101,6 +103,10 @@ def main() -> int:
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
             self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
             self.style, self.marks, self.large = "", [], False
+
+        def showEvent(self, event) -> None:  # noqa: N802
+            super().showEvent(event)
+            exclude_from_capture(self)
 
         def update_marks(self, msg: dict) -> None:
             self.style, self.marks, self.large = msg.get("style", ""), msg.get("marks", []), bool(msg.get("large"))

@@ -5,7 +5,7 @@ would act in Dry-run mode), so you always see the agent's target at a glance.
 """
 from __future__ import annotations
 
-from .qt import QColor, QFont, QPainter, QPen, QRectF, Qt, QTimer, QWidget
+from .qt import QColor, QFont, QPainter, QPen, QRectF, Qt, QTimer, QWidget, exclude_from_capture
 
 
 class CompanionOverlay(QWidget):
@@ -32,6 +32,10 @@ class CompanionOverlay(QWidget):
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self.hide)
         self.resize(260, 68)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        exclude_from_capture(self)
 
     def show_target(self, gx: float, gy: float, label: str, *, color: str = "#38bdf8", ttl_ms: int = 1800) -> None:
         self._label = label[:42]

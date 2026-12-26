@@ -57,6 +57,7 @@ from .qt import (
     QWidget,
     QtWidgets,
     Signal,
+    exclude_from_capture,
 )
 from .secrets import (
     MANAGED_KEY_ENVS,
@@ -1397,6 +1398,7 @@ class TandemWindow(QWidget):
         self.engine.log_line.connect(self._on_log)
         self.engine.transcript_updated.connect(self._on_transcript)
         self.engine.mic_level.connect(self._on_mic_level)
+        self.engine.speech_started.connect(self._on_speech_started)
         self.engine.overlay_target.connect(lambda gx, gy, lbl, col: self.overlay.show_target(gx, gy, lbl, color=col))
         self.engine.confirm_needed.connect(self._show_confirm)
         self.engine.confirm_cleared.connect(self._hide_confirm)
@@ -1564,9 +1566,19 @@ class TandemWindow(QWidget):
         self.input_edit.clear()
         self._clear_substatus()
 
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        exclude_from_capture(self)
+
     def _on_mic_level(self, lvl: float) -> None:
         self._mic_level = lvl
         self.orb.set_mic(lvl)
+
+    def _on_speech_started(self) -> None:
+        self.orb.set_mic(max(self._mic_level, 0.45))
+        if self._current_state in ("Listening", "Dictating") and not self.input_edit.text():
+            self.input_edit.setPlaceholderText("Hearing you…")
+        self.update()
 
     def _on_transcript(self, text: str) -> None:
         self.input_edit.clear()

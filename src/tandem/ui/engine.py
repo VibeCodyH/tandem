@@ -90,6 +90,7 @@ class TandemEngine(QObject):
     log_line = Signal(str)
     transcript_updated = Signal(str)
     mic_level = Signal(float)
+    speech_started = Signal()
     overlay_target = Signal(float, float, str, str)  # gx, gy, label, hex_color
     confirm_needed = Signal(str, str, int)  # confirm_id, summary, countdown_s
     confirm_cleared = Signal()
@@ -451,13 +452,38 @@ class TandemEngine(QObject):
         await self._act_on(intent)
 
     async def _on_interrupt(self, transcript: str) -> None:
-        """Someone talks while Tandem does. Only "stop" gets through, and also at
-        the end of what was heard, where Tandem's own voice comes before it."""
+        """Someone talks while Tandem does. Normally only "stop" gets through,
+        and while a confirmation prompt is open, "no" and "confirm" get through
+        too (each guarded against Tandem's own spoken echo)."""
         said = clean(transcript)
-        if said not in STOP and said.split()[-1:] != ["stop"]:
+        if not said:
             return
         live = self._live_player is not None and self._live_player.is_playing
-        own_word = re.search(r"\bstop\b", self._live_said if live else self._speaker.text, re.I)
+        spoken = self._live_said if live else self._speaker.text
+        tail = said.split()[-1:]
+
+        if self._confirm_futs:
+            intent = self._handsfree.route(transcript, busy=self._busy, confirming=True)
+            if intent.kind == "no" or tail == ["no"]:
+                if not (tail == ["no"] and re.search(r"\bno\b", spoken, re.I)):
+                    self._speaker.stop()
+                    await self._act_on(Intent("no"))
+                return
+            if intent.kind == "yes" or tail == ["confirm"]:
+                if not re.search(r"\bconfirm\b", spoken, re.I):
+                    self._speaker.stop()
+                    await self._act_on(Intent("yes"))
+                return
+            if intent.kind == "stop" or tail == ["stop"]:
+                if not re.search(r"\bstop\b", spoken, re.I):
+                    self._speaker.stop()
+                    await self._act_on(Intent("stop"))
+                return
+            return
+
+        if said not in STOP and tail != ["stop"]:
+            return
+        own_word = re.search(r"\bstop\b", spoken, re.I)
         self._speaker.stop()
         if (self._busy or live) and not own_word:
             await self._act_on(Intent("stop"))
@@ -729,7 +755,10 @@ class TandemEngine(QObject):
         return t.name if t is not None else ""
 
     async def _ask(self, action: str, why: str = "") -> bool:
-        """Ask before `action`. Silence means no."""
+        """Ask before `action`. Silence or window focus hijack means no."""
+        # Snapshot the target window before showing the prompt; this also caches
+        # the target HWND/app for focus_last_window() on Windows and macOS.
+        before_win = await asyncio.to_thread(active_window_info)
         cid = f"cfm_{int(time.monotonic() * 1000)}"
         fut = self._loop.create_future()
         self._confirm_futs[cid] = fut
@@ -737,7 +766,9 @@ class TandemEngine(QObject):
         seconds = max(10, int(self.prefs.get("confirm_timeout_s", 60)))
         self.confirm_needed.emit(cid, f"{action} — {why}" if why else action, seconds)
         if self.prefs.get("speak_replies"):
-            self._speaker.say(f'Should I {action}? Say "confirm" or "no".')
+            # Keep the spoken prompt short and avoid speaking "confirm"/"no" so
+            # Tandem's own TTS echo never collides with the user's barge-in answer.
+            self._speaker.say(f"Should I {action}?")
         try:
             approved = await asyncio.wait_for(fut, timeout=seconds)
         except TimeoutError:
@@ -749,6 +780,16 @@ class TandemEngine(QObject):
             self.state_changed.emit("Working")
         if approved and self.prefs.get("mode") == "drive":
             await asyncio.to_thread(focus_last_window)  # answering with a button or key moved the focus to us
+        if approved and before_win is not None:
+            after_win = await asyncio.to_thread(active_window_info)
+            if after_win is not None:
+                changed = (
+                    (before_win.pid and after_win.pid and after_win.pid != before_win.pid)
+                    or (not before_win.pid and (after_win.app, after_win.title) != (before_win.app, before_win.title))
+                )
+                if changed:
+                    self._announce("The active window changed while waiting, so I did not do it.")
+                    return False
         return bool(approved)
 
     async def _execute_task(self, text: str) -> None:
@@ -977,6 +1018,10 @@ class TandemEngine(QObject):
             self.log_line.emit(message)
             self.error_occurred.emit(message)
 
+        def speech_start() -> None:
+            if not self._handsfree.asleep:
+                self.speech_started.emit()
+
         def transcribing() -> None:
             if not self._busy and not self._confirm_futs and not self._handsfree.asleep:
                 self.state_changed.emit("Thinking")
@@ -996,6 +1041,7 @@ class TandemEngine(QObject):
             on_interrupt=self._on_interrupt,
             end_silence_ms=end_silence_ms,
             on_level=self.mic_level.emit,
+            on_speech_start=speech_start,
             on_transcribing=transcribing,
             on_problem=problem,
         )
