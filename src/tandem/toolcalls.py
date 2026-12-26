@@ -141,6 +141,7 @@ class CallReader:
         self._calls: dict[int, dict[str, Any]] = {}
         self.stopped = False  # after a call nobody understands, nothing else may run
         self.seen = False
+        self.bad_json: list[str] = []
 
     def feed(self, deltas: list[dict]) -> Iterator[str]:
         for d in deltas:
@@ -180,6 +181,7 @@ class CallReader:
         try:
             args = json.loads(call["arguments"] or "{}")
         except ValueError:
+            self.bad_json.append(call["name"])
             args = {}
         line = as_line(call["name"], args if isinstance(args, dict) else {})
         if line is None:

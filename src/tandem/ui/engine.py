@@ -32,7 +32,7 @@ from ..brain.controls import Controls
 from ..capture.backends import make_backend
 from ..capture.capturer import Capturer
 from ..capture.displays import active_window_info, cursor_position, focus_last_window, pick_display
-from ..capture.gate import ChangeGate
+from ..capture.gate import ChangeGate, align_for_model
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..commands import POINTER, parse_line
@@ -548,7 +548,12 @@ class TandemEngine(QObject):
         elif kind == "scratch":
             await self._start(self._scratch)
         elif kind == "command":
-            await self._start_task(intent.text)
+            if self._active_brain is not None and self._busy:
+                self._active_brain.steer(intent.text)
+                self.log_line.emit(f"Steering: {intent.text}")
+                self.say_received.emit(f"Redirecting: {intent.text}")
+            else:
+                await self._start_task(intent.text)
         elif not self._busy:
             self._show_resting_state()
 
@@ -870,6 +875,7 @@ class TandemEngine(QObject):
                 ring,
                 fps=cfg.fps,
                 max_edge=cfg.max_edge,
+                align=align_for_model(cfg.provider),
                 jpeg_quality=cfg.jpeg_quality,
                 gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
                 display_picker=(lambda: pick_display(0)) if cfg.display == 0 else None,

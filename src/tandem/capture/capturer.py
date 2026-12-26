@@ -9,7 +9,7 @@ from PIL import Image
 
 from ..clock import SessionClock
 from ..types import DisplayGeometry, Frame
-from .gate import ChangeGate, encode_jpeg
+from .gate import ChangeGate, encode_jpeg, fit_size
 from .ring import FrameRing
 
 
@@ -26,6 +26,7 @@ class Capturer:
         *,
         fps: float = 4.0,
         max_edge: int = 1280,
+        align: int = 1,
         jpeg_quality: int = 70,
         gate: ChangeGate | None = None,
         on_frame: Callable[[Frame], None] | None = None,
@@ -38,6 +39,7 @@ class Capturer:
         self.ring = ring or FrameRing()
         self.fps = fps
         self.max_edge = max_edge
+        self.align = max(1, int(align))
         self.jpeg_quality = jpeg_quality
         self.gate = gate or ChangeGate()
         self.on_frame = on_frame
@@ -59,6 +61,10 @@ class Capturer:
         t = self.clock.now()
         t0 = time.monotonic()
         img: Image.Image = self.backend.grab(self.display, self.max_edge)
+        if self.align > 1:
+            target = fit_size(img.width, img.height, self.max_edge, align=self.align)
+            if target != img.size:
+                img = img.resize(target, Image.Resampling.BILINEAR)
         t1 = time.monotonic()
         self.stats["grabs"] += 1
         self.stats["grab_ms"] = round((t1 - t0) * 1000, 1)
