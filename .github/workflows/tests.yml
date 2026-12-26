@@ -74,4 +74,4 @@ jobs:
           command -v zstd >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq zstd)
           ENGINE=$(command -v podman || command -v docker)
           zstd -dc /tmp/tandem-e2e.tar.zst | "$ENGINE" load
-      - run: tests/e2e/run.sh -- --e2e-shard=${{ matrix.shard }}/4
+      - run: tests/e2e/run.sh -- tests/e2e --e2e-shard=${{ matrix.shard }}/4
