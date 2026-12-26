@@ -31,6 +31,7 @@ from ..telemetry import Telemetry
 from ..toolcalls import NO_SUCH_TOOL, TOOLS, use_tools
 from ..types import Frame
 from .controls import Controls
+from .memory import TokenForecast, compact_talk
 from .prompt import build_context, system_prompt, tools_prompt
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
@@ -62,6 +63,7 @@ class BrainConfig:
     incognito_shield: bool = True  # block model sends on incognito/private windows (password vaults always blocked)
     earlier_screens: int = 2  # at most this many earlier screenshots a tool-call model sees again
     screen_drop_step: int = 2  # drop old screenshots in steps to preserve local KV prefix cache
+    compact_at_tokens: int = 10500  # token-forecast watermark for memory compaction (0 disables)
     max_frame_age_s: float | None = 8.0  # live-mode capture-stall guard (None disables)
 
 
@@ -205,6 +207,9 @@ class Brain:
         self._same_turns = 0  # turns in a row that did exactly that
         self._talk: list[list[Message]] = []  # the turns so far, for a model that acts through tool calls
         self._told = ("", "")  # the task and task list that conversation has seen
+        self._forecast = TokenForecast(compact_at_tokens=self.cfg.compact_at_tokens, keep_recent=self.cfg.earlier_screens)
+        self._handover = ""
+        self._prefetch_controls: tuple[int, str | None, asyncio.Task] | None = None
         self.last_point = None  # PointResult of the last `point` line
 
     # ------------------------------------------------------------------ utils
@@ -513,6 +518,45 @@ class Brain:
         except Exception:
             return None
 
+    def _cancel_prefetch_controls(self) -> None:
+        if self._prefetch_controls is not None:
+            _, _, task = self._prefetch_controls
+            self._prefetch_controls = None
+            if not task.done():
+                task.cancel()
+
+    def _start_prefetch_controls(self, frame: Frame | None) -> None:
+        """Speculatively read AT-SPI/AX/UIA controls in the background right after settle."""
+        if self.controls is None or frame is None or self.cfg.dry_run:
+            return
+        self._cancel_prefetch_controls()
+        win = self._read_active_window()
+        if blocked_window_reason(win, incognito_shield=self.cfg.incognito_shield):
+            return
+        task = asyncio.create_task(
+            asyncio.to_thread(self.controls.look, frame, incognito_shield=self.cfg.incognito_shield)
+        )
+        self._prefetch_controls = (frame.seq, win, task)
+
+    async def _load_controls(self, frame: Frame) -> dict:
+        pref = self._prefetch_controls
+        self._prefetch_controls = None
+        if pref is not None:
+            seq, win, task = pref
+            if seq == frame.seq and win == self._turn_window:
+                try:
+                    return await task
+                except Exception as exc:
+                    self._log("controls_error", error=str(exc)[:200])
+                    return {}
+            if not task.done():
+                task.cancel()
+        try:
+            return await asyncio.to_thread(self.controls.look, frame, incognito_shield=self.cfg.incognito_shield)
+        except Exception as exc:
+            self._log("controls_error", error=str(exc)[:200])
+            return {}
+
     def _look_closer(self, cmd: Command) -> None:
         """After a click that did nothing, show the planner that spot enlarged,
         so it corrects its aim instead of clicking the same point again."""
@@ -654,10 +698,7 @@ class Brain:
             return 0, True
         spots = {}
         if self.controls is not None:
-            try:
-                spots = await asyncio.to_thread(self.controls.look, frame, incognito_shield=self.cfg.incognito_shield)
-            except Exception as exc:
-                self._log("controls_error", error=str(exc)[:200])
+            spots = await self._load_controls(frame)
         self._lost_place = None
         safe_window = sanitize_untrusted(self._turn_window) if self._turn_window else None
         a = self.tasks.active()
@@ -839,6 +880,27 @@ class Brain:
             self.feedback = sent_feedback + [f for f in self.feedback if f not in sent_feedback]
         if self.tools:
             self._remember_turn(turn, Message("user", context, images=(frame,)), self.confirmed[done_before:])
+            self._forecast.observe(getattr(pt, "input_tokens", None))
+            if self._forecast.should_compact(turn=turn, talk_len=len(self._talk)):
+                a_now = self.tasks.active()
+                comp = await compact_talk(
+                    self._talk,
+                    task=self.task,
+                    keep_recent=self.cfg.earlier_screens,
+                    pinned_utterances=self.transcript,
+                    notes=self.tasks.notes(a_now.id if a_now else None),
+                    prior_handover=self._handover,
+                )
+                self._talk = comp.talk
+                self._handover = comp.handover
+                self._forecast.mark_compacted(turn)
+                self._log(
+                    "memory_compacted",
+                    turn=turn,
+                    dropped_turns=comp.dropped_turns,
+                    pinned_utterances=comp.pinned_count,
+                    tokens_before=getattr(pt, "input_tokens", None),
+                )
             if getattr(self.provider, "had_bad_json", False):
                 self.feedback.append(
                     "One tool call had invalid JSON arguments and did not run; check the screenshot before retrying."
@@ -996,6 +1058,9 @@ class Brain:
     # -------------------------------------------------------------------- run
     async def run(self, task: str) -> RunResult:
         self.task, self._talk = task, []
+        self._handover = ""
+        self._forecast = TokenForecast(compact_at_tokens=self.cfg.compact_at_tokens, keep_recent=self.cfg.earlier_screens)
+        self._cancel_prefetch_controls()
         self._capture_stalled = None
         self._last_turn_dispatch_t = None
         self._last_turn_changed = None
@@ -1157,6 +1222,8 @@ class Brain:
             else:
                 self._last_turn_dispatch_t = None
                 self._last_turn_changed = None
+            if changed and turn < self.cfg.max_turns:
+                self._start_prefetch_controls(self.ring.newest())
             if not self.cfg.dry_run and self._turn_mutated and not changed and self._last_mutating_cmd is not None:
                 self.feedback.append(
                     f"No screen change detected after {self._last_mutating_cmd.as_written} "
@@ -1175,6 +1242,7 @@ class Brain:
             result.summary = f"I used all {turn} steps and did not finish"
         result.turns = turn
         # Clocks still waiting for a screen change are not worth waiting for.
+        self._cancel_prefetch_controls()
         for w in self._watchers:
             w.cancel()
         await asyncio.gather(*self._watchers, return_exceptions=True)

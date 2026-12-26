@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 from ..commands import Command
 from .keys import KEY_CODES, MODIFIERS, flags_for
-from .mapping import Mapping
+from .mapping import Mapping, route_drag_points
 
 
 @dataclass
@@ -100,9 +100,8 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
         x1, y1 = mapping.to_global(a["x1"], a["y1"])
         x2, y2 = mapping.to_global(a["x2"], a["y2"])
         evs = [OSEvent("mouse_move", x1, y1, flags=f), OSEvent("mouse_down", x1, y1, flags=f), OSEvent("sleep", ms=50)]
-        steps = 8
-        for i in range(1, steps + 1):
-            evs.append(OSEvent("mouse_drag", x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps, flags=f))
+        for px, py in route_drag_points(x1, y1, x2, y2, mapping.displays, steps=8):
+            evs.append(OSEvent("mouse_drag", px, py, flags=f))
             evs.append(OSEvent("sleep", ms=12))
         evs.append(OSEvent("mouse_up", x2, y2, flags=f))
         return evs
