@@ -10,8 +10,17 @@ from __future__ import annotations
 import atexit
 import ctypes
 import functools
+import socket
 import time
 from typing import Iterator
+
+_OPEN: set["SpareKeys"] = set()
+
+
+def close_all() -> None:
+    """Restore any lent X11 keys and close open displays (e.g. before Xvfb exits)."""
+    for spare in list(_OPEN):
+        spare.close()
 
 SETTLE_S = 0.5  # how long a busy app may take to read the letters already typed
 FIRST_SPARE = 97  # below this are the letter keys, on every keyboard
@@ -49,12 +58,40 @@ class SpareKeys:
         x.XChangeKeyboardMapping.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_ulong), ctypes.c_int]
         x.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
         x.XFree.argtypes = [ctypes.c_void_p]
+        x.XConnectionNumber.argtypes = [ctypes.c_void_p]
+        x.XConnectionNumber.restype = ctypes.c_int
+        x.XCloseDisplay.argtypes = [ctypes.c_void_p]
         self._x = x
         self._display = x.XOpenDisplay(None)
         if not self._display:
             raise OSError("no X11 display")
         self._typed_at = 0.0
-        atexit.register(self._give_back)
+        _OPEN.add(self)
+        atexit.register(self.close)
+
+    def _display_alive(self, display) -> bool:
+        """Check X11 socket EOF before calling libX11, whose IO error handler calls _exit(1)."""
+        fd = self._x.XConnectionNumber(display)
+        if fd < 0:
+            return False
+        try:
+            with socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                data = sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+                return len(data) > 0
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+
+    def close(self) -> None:
+        _OPEN.discard(self)
+        atexit.unregister(self.close)
+        if not self._display:
+            return
+        display, self._display = self._display, None
+        if self._display_alive(display):
+            self._give_back_display(display)
+            self._x.XCloseDisplay(display)
 
     def _keys(self) -> dict[int, list[int]]:
         low, high, per = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
@@ -73,12 +110,20 @@ class SpareKeys:
         time.sleep(max(0.0, self._typed_at + SETTLE_S - time.monotonic()))
 
     def _give_back(self) -> None:
-        lent = self._find_lent(self._keys())
-        if lent:
-            self._wait_until_read()
-            for key in lent.values():
-                self._put(key, 0)
-            self._x.XSync(self._display, 0)
+        if self._display and self._display_alive(self._display):
+            self._give_back_display(self._display)
+
+    def _give_back_display(self, display) -> None:
+        prev, self._display = self._display, display
+        try:
+            lent = self._find_lent(self._keys())
+            if lent:
+                self._wait_until_read()
+                for key in lent.values():
+                    self._put(key, 0)
+                self._x.XSync(display, 0)
+        finally:
+            self._display = prev
 
     def _find_lent(self, keys: dict[int, list[int]]) -> dict[str, int]:
         """Read back each time: a new layout clears them, and a Tandem that was killed leaves some."""

@@ -20,6 +20,12 @@ else:
         sess = Session(mode=os.environ.get("TANDEM_E2E_SESSION", "x11"))
         sess.start()
         yield sess
+        try:
+            from tandem.act.x11_keys import close_all
+
+            close_all()
+        except Exception:
+            pass
         sess.stop()
 
     @pytest.fixture
