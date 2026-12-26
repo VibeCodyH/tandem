@@ -63,20 +63,25 @@ Everything else goes to the AI model you pick: *"find the cheapest flight on thi
 
 Some small local models only aim well when they answer with tool calls. Tandem does that by itself for **Tandem-4B** (`tandem-holo31-4b-r2` / `tandem-holo31-4b-r2-q4km`), Holo 3 and 4, NorthCUA and Qwen3.5. For another one, put `tool_calls = "on"` in `~/.config/tandem/config.toml`.
 
-### Free local model (no API bill, runs on 6–8 GB GPUs)
+### Free local model (no API bill, runs on 6–8 GB GPUs & Apple Silicon Macs)
 
 Tandem's clean-room Apache-2.0 fine-tune of `Hcompany/Holo-3.1-4B` (**Tandem-4B R2**) closes the gap to paid cloud models at $0 to run:
 
+- **Download weights (Apache-2.0):** [huggingface.co/PokeBench/Tandem-4B-R2-GGUF](https://huggingface.co/PokeBench/Tandem-4B-R2-GGUF)
+
 | Model (Apache-2.0 local) | File size | VRAM | MiniWoB++ (130) | Unseen (117) |
 |---|---|---|---|---|
-| **Tandem-4B R2 (`Q4_K_M`)** | 2.6 GB + 642 MB mmproj | ~4–4.7 GB (fits 6 GB GPUs) | **82 / 130** (+16 vs base) | **73 / 117** |
-| **Tandem-4B R2 (`Q8_0`)** | 4.2 GB + 642 MB mmproj | ~6.4 GB (fits 8 GB GPUs) | **78 / 130** (+12 vs base) | **70 / 117** |
+| **Tandem-4B R2 (`Q4_K_M`)** | 2.6 GB + 642 MB mmproj | ~4–4.7 GB (fits 6 GB GPUs & 8 GB Macs) | **82 / 130** (+16 vs base) | **73 / 117** |
+| **Tandem-4B R2 (`Q8_0`)** | 4.2 GB + 642 MB mmproj | ~6.4 GB (fits 8 GB GPUs & 16 GB Macs) | **78 / 130** (+12 vs base) | **70 / 117** |
 | Untuned `Holo-3.1-4B` (`Q8_0`) | 4.2 GB + 642 MB mmproj | ~6.4 GB | 66 / 130 | 59 / 117 |
 | Paid `Claude Haiku` (cloud ref.) | Cloud ($) | — | 84 / 130 | 75 / 117 |
 
-Serve it locally with `llama-server` and point Tandem at it:
+Download and serve it locally with `llama-server` (Linux CUDA/Vulkan or macOS Metal via `brew install llama.cpp`):
 
 ```bash
+hf download PokeBench/Tandem-4B-R2-GGUF \
+  tandem-holo31-4b-r2-q4km.gguf holo31-4b-mmproj.gguf --local-dir .
+
 llama-server \
   -m tandem-holo31-4b-r2-q4km.gguf \
   --mmproj holo31-4b-mmproj.gguf \
@@ -93,7 +98,7 @@ provider = "openai-compatible:tandem-holo31-4b-r2-q4km"
 openai-compatible = "http://127.0.0.1:8000/v1"
 ```
 
-On Linux the model gets a screenshot and a numbered list of the buttons, links and fields in the window you are using. It answers with *click #7*, and Tandem looks up number 7 again right before clicking. If that button moved, the click follows it. If it is gone, nothing is clicked and nothing after it is typed. The list holds names, which boxes are ticked and which field has the keyboard, never what is written in a field, and it is not sent for password managers or private browser windows. A task gets 30 looks at the screen or 10 minutes, and Tandem tells you when it is stuck.
+On Linux and macOS the model gets a screenshot and a numbered list of the buttons, links and fields in the window you are using. It answers with *click #7*, and Tandem looks up number 7 again right before clicking. If that button moved, the click follows it. If it is gone, nothing is clicked and nothing after it is typed. The list holds names, which boxes are ticked and which field has the keyboard, never what is written in a field, and it is not sent for password managers or private browser windows. A task gets 30 looks at the screen or 10 minutes, and Tandem tells you when it is stuck.
 
 Tandem looks at the monitor you are working on and switches when you do. You can also give it all monitors at once in Settings, but the picture is less sharp.
 
@@ -117,7 +122,12 @@ tandem app
 
 If something is missing, `tandem doctor` prints the command that fixes it. To use an AI model, click **⋯** on the pill, open **Settings & API Keys** and paste a key. It is stored in your system keyring.
 
-**Where it works:** Hyprland, Sway, and any desktop in an X11 session. GNOME and KDE on Wayland do not let Tandem find or control windows yet. GTK 3, GTK 4, Qt and Chromium apps get numbers and names. Apps that do not describe their controls still work with the grid.
+**Where it works:**
+- **Linux:** Hyprland, Sway, and any desktop in an X11 session (GNOME and KDE on Wayland do not let Tandem find or control windows yet). GTK 3, GTK 4, Qt, and Chromium apps get numbered controls.
+- **macOS (Apple Silicon & Intel, macOS 14+):** ScreenCaptureKit capture, Quartz CGEvent input + double-`Esc`/stop-on-touch tap, and `AXUIElement` numbered controls across native apps, Safari, Chrome, and Electron (`tandem doctor` checks Screen Recording, Accessibility, and Input Monitoring and prints exact System Settings links).
+- **Windows:** Coming next.
+
+Apps that do not describe their controls still work with the grid.
 
 ### Everyday shortcuts (Hyprland)
 

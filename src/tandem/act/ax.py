@@ -67,9 +67,7 @@ def _from_target(t) -> AXElement:
 
 
 def query_actionable_elements(max_elements: int = 120) -> list[dict]:
-    """What can be clicked in the active window (Linux)."""
-    if sys.platform == "darwin":
-        return []
+    """What can be clicked in the active window (Linux AT-SPI2 & macOS AXUIElement)."""
     from .atspi import read_window
 
     named = [t for t in read_window().targets if t.name]
@@ -141,6 +139,16 @@ def active_window() -> str | None:
     Ignores Tandem's own floating HUD/overlay windows and always fails soft.
     """
     if sys.platform == "darwin":
+        try:
+            from ..capture.displays import active_window_info
+
+            win = active_window_info()
+            if win is not None:
+                if win.app and win.title and win.title != win.app:
+                    return f"{win.app} — {win.title[:80]}"
+                return (win.app or win.title[:80]) or None
+        except Exception:
+            pass
         try:
             from AppKit import NSWorkspace
 

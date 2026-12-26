@@ -467,7 +467,7 @@ async def _run_async(args, cfg: Config) -> int:
     killswitch = KillSwitch()
     exec_backend = make_live_backend() if live else DryRunBackend()
     executor = Executor(exec_backend, clock, killswitch, live=live)
-    if live and sys.platform != "darwin":
+    if live:
         from .act.aim import aim
 
         executor.aim = aim
@@ -481,7 +481,7 @@ async def _run_async(args, cfg: Config) -> int:
         provider=provider, decider=decider, ring=ring, executor=executor, gate=gate, clock=clock,
         telemetry=tele, tasks=tasks, killswitch=killswitch, printer=out, cursor=cursor_position,
         ax_chain=element_chain, active_window=active_window,
-        controls=Controls() if sys.platform != "darwin" else None,
+        controls=Controls(),
         config=BrainConfig(max_turns=cfg.turns_for(live), max_seconds=cfg.seconds_for(live), max_tokens=cfg.max_tokens,
                            frames_per_turn=cfg.frames_per_turn, app_response_timeout_s=cfg.app_response_timeout_s,
                            coordinate_space=cfg.coordinate_space, tool_calls=cfg.tool_calls,

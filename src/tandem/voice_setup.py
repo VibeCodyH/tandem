@@ -135,13 +135,13 @@ def install(say: Say = print) -> None:
 
 # -------------------------------------------------------------------- autostart
 def autostart_file() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "LaunchAgents" / "com.tandem.handsfree.plist"
     config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     return config / "autostart" / "tandem.desktop"
 
 
 def set_autostart(on: bool, say: Say = print) -> None:
-    if sys.platform == "darwin":
-        raise SetupError("on a Mac, add Tandem under System Settings > General > Login Items instead")
     path = autostart_file()
     if not on:
         path.unlink(missing_ok=True)
@@ -152,6 +152,18 @@ def set_autostart(on: bool, say: Say = print) -> None:
                          "sending everything the microphone hears to a cloud service")
     exe = shutil.which("tandem") or str(Path(sys.executable).with_name("tandem"))
     path.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "darwin":
+        import plistlib
+
+        plist = {
+            "Label": "com.tandem.handsfree",
+            "ProgramArguments": [exe, "app", "--tray", "--asleep"],
+            "RunAtLoad": True,
+            "KeepAlive": False,
+        }
+        path.write_bytes(plistlib.dumps(plist))
+        say(f'Tandem will start asleep at login. Say "wake up" to use it.\nWrote {path}')
+        return
     command = f'"{exe}" app --tray --asleep'
     path.write_text(
         "[Desktop Entry]\nType=Application\nName=Tandem\n"

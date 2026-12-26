@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
+import sys
 import threading
 import time
 import unicodedata
@@ -309,6 +310,10 @@ def _on_screen(targets: list[Target]) -> list[Target]:
 
 def read_window(win: WindowInfo | None = None, *, budget_s: float = 1.2) -> Reading:
     """Everything that can be clicked in the active window. Never raises."""
+    if sys.platform == "darwin":
+        from .ax_darwin import read_window as _read_darwin
+
+        return _read_darwin(win, budget_s=budget_s)
     win = win or active_window_info()
     if win is None:
         return Reading(problem="I cannot tell which window is active")
@@ -393,6 +398,10 @@ def _inside(node, frame) -> bool:
 
 def still_there(target: Target, win: WindowInfo) -> Target | None:
     """Where `target` is now, or None if it went away or became something else."""
+    if sys.platform == "darwin":
+        from .ax_darwin import still_there as _still_darwin
+
+        return _still_darwin(target, win)
     try:
         A = _atspi()
         with _lock:

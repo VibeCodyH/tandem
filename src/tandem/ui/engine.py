@@ -66,7 +66,7 @@ class _OverlayExecutor(Executor):
     def __init__(self, backend, clock, killswitch, *, live: bool, on_target):
         super().__init__(backend, clock, killswitch, live=live)
         self._on_target = on_target
-        if live and sys.platform != "darwin":
+        if live:
             self.aim = aim
 
     async def execute(self, cmd, frame):
@@ -877,7 +877,7 @@ class TandemEngine(QObject):
                 ax_chain=element_chain,
                 active_window=active_window,
                 user_idle=(self._monitor.idle_for if self._monitor else None),
-                controls=Controls() if sys.platform != "darwin" else None,
+                controls=Controls(),
                 config=BrainConfig(
                     max_turns=cfg.turns_for(live_mode),
                     max_seconds=cfg.seconds_for(live_mode),

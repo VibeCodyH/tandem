@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import tempfile
 import time
 
 import pytest
@@ -60,6 +62,7 @@ def test_parse_sway_wlr_and_xrandr():
     assert len(xr) == 2 and xr[0].name == "DP-1" and xr[1].x == 2560.0
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux evdev keymap only")
 def test_all_tandem_keys_mapped_to_linux_evdev():
     for key in KEY_CODES:
         assert key in LINUX_KEY_NAMES
@@ -142,21 +145,22 @@ def test_stt_auto_and_gemini_resolution(monkeypatch):
     assert isinstance(stt, GeminiTranscription)
 
 
-def test_pcm_rms_and_ipc_roundtrip(tmp_path, monkeypatch):
+def test_pcm_rms_and_ipc_roundtrip(monkeypatch):
     assert pcm_rms(b"\x00\x00" * 100) == 0.0
     assert pcm_rms((b"\x00\x20") * 100) > 0.4
 
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
-    received = []
-    srv = IPCServer(lambda req: (received.append(req), {"ok": True, "echo": req.get("action")})[1])
-    srv.start()
-    try:
-        time.sleep(0.05)
-        res = send_ctl("voice")
-        assert res["ok"] is True and res["echo"] == "voice"
-        assert received == [{"action": "voice"}]
-    finally:
-        srv.stop()
+    with tempfile.TemporaryDirectory(prefix="tnd-") as short_dir:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", short_dir)
+        received = []
+        srv = IPCServer(lambda req: (received.append(req), {"ok": True, "echo": req.get("action")})[1])
+        srv.start()
+        try:
+            time.sleep(0.05)
+            res = send_ctl("voice")
+            assert res["ok"] is True and res["echo"] == "voice"
+            assert received == [{"action": "voice"}]
+        finally:
+            srv.stop()
 
 
 def test_codex_provider_registry_and_discovery_ranking():

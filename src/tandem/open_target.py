@@ -235,9 +235,11 @@ def resolve_open_target(target: str) -> tuple[str, list[str] | None]:
     if p.is_absolute() and p.exists():
         return str(p), (["open", str(p)] if sys.platform == "darwin" else ["xdg-open", str(p)])
 
-    # 6. macOS `open -a`
+    # 6. macOS `open -a` (only when the app actually exists on this Mac)
     if sys.platform == "darwin":
-        return raw, ["open", "-a", raw]
+        if _macos_app_exists(raw):
+            return raw, ["open", "-a", raw]
+        return raw, None
 
     # 7. An installed desktop app. Programs without a launcher are not started:
     # a misheard word must not run `reboot` or `yes`.
@@ -246,6 +248,31 @@ def resolve_open_target(target: str) -> tuple[str, list[str] | None]:
         return app.name, ["gtk-launch", app.id]
 
     return raw, None
+
+
+def _macos_app_exists(name: str) -> bool:
+    """Check whether `name` resolves to an installed macOS application bundle."""
+    try:
+        from AppKit import NSWorkspace
+
+        if NSWorkspace.sharedWorkspace().fullPathForApplication_(name):
+            return True
+    except Exception:
+        pass
+    low = name.lower().removesuffix(".app")
+    for base in (
+        Path("/Applications"),
+        Path("/System/Applications"),
+        Path("/System/Applications/Utilities"),
+        Path.home() / "Applications",
+    ):
+        try:
+            for item in base.iterdir():
+                if item.suffix.lower() == ".app" and item.stem.lower() == low:
+                    return True
+        except OSError:
+            continue
+    return False
 
 
 def launch_target(target: str) -> tuple[bool, str]:

@@ -22,7 +22,22 @@ if [ "$(uname)" = Linux ]; then
   # -I: next to that file, Python would take our types.py for its own.
   "$python" -I src/tandem/needs.py $yes
 else
-  python=python3
+  # macOS ships Python 3.9 in /usr/bin; prefer Homebrew/pyenv Python >= 3.11 or uv.
+  python=""
+  for cand in /opt/homebrew/bin/python3 /usr/local/bin/python3 python3.13 python3.12 python3.11 python3; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+      python="$cand"
+      break
+    fi
+  done
+  if [ -z "$python" ]; then
+    if command -v uv >/dev/null 2>&1; then
+      python="3.12"
+    else
+      echo "Tandem needs Python 3.11 or newer. On macOS, install it with: brew install python" >&2
+      exit 1
+    fi
+  fi
 fi
 
 echo "Installing Tandem..."

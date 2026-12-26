@@ -204,6 +204,7 @@ def test_autostart_needs_offline_speech_and_can_be_undone(monkeypatch):
     assert not voice_setup.autostart_file().exists()
     monkeypatch.setattr(voice_setup.ParakeetLocalTranscription, "is_available", classmethod(lambda cls: True))
     voice_setup.set_autostart(True, said.append)
-    assert "app --tray --asleep" in voice_setup.autostart_file().read_text()
+    content = voice_setup.autostart_file().read_text()
+    assert all(tok in content for tok in ("app", "--tray", "--asleep"))
     voice_setup.set_autostart(False, said.append)
     assert not voice_setup.autostart_file().exists()
