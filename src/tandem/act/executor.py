@@ -13,6 +13,7 @@ from ..safety.killswitch import KillSwitch
 from ..types import Frame
 from .events import HeldState, OSEvent, plan_events, release_all
 from .mapping import Mapping
+from .win32 import InputError
 
 INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait", "open"}
 
@@ -56,7 +57,7 @@ class Executor:
             await self._correct(res.events)
         try:
             await self._post_events(res)
-        except CannotOpen as exc:
+        except (CannotOpen, InputError) as exc:
             res.error = str(exc)
         except BaseException:
             self.release_all()

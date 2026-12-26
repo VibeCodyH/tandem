@@ -10,8 +10,22 @@ import ctypes
 import time
 from typing import Iterable
 
+from .clipboard import PASTE_MIN_CHARS, paste_win32
 from .events import OSEvent
 from .quartz import OUR_TAG
+
+
+class InputError(RuntimeError):
+    """OS rejected or partially delivered an input batch."""
+
+
+class OSRejected(InputError):
+    """Windows blocked input delivery (typically UIPI / elevated admin window)."""
+
+
+class InputUncertain(InputError):
+    """Windows accepted only a partial prefix of an input batch (do not replay)."""
+
 
 # Win32 SendInput constants
 INPUT_MOUSE = 0
@@ -26,8 +40,11 @@ MOUSEEVENTF_MIDDLEDOWN = 0x0020
 MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_WHEEL = 0x0800
 MOUSEEVENTF_HWHEEL = 0x1000
+MOUSEEVENTF_MOVE_NOCOALESCE = 0x2000
 MOUSEEVENTF_VIRTUALDESK = 0x4000
 MOUSEEVENTF_ABSOLUTE = 0x8000
+
+MAPVK_VK_TO_VSC_EX = 4
 
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
@@ -180,10 +197,13 @@ class _INPUT(ctypes.Structure):
 class Win32Backend:
     name = "win32"
 
-    def __init__(self, *, _user32=None) -> None:
+    def __init__(self, *, _user32=None, use_clipboard_paste: bool = True) -> None:
+        self._held_keys: dict[str, tuple[int, int, int]] = {}  # key -> (vk, scan, flags)
+        self._use_clipboard_paste = use_clipboard_paste
         if _user32 is not None:
             self._u32 = _user32
         else:
+            from ctypes import wintypes
             from ..capture.displays import ensure_win32_dpi_awareness
 
             ensure_win32_dpi_awareness()
@@ -192,13 +212,84 @@ class Win32Backend:
             self._u32.SendInput.restype = ctypes.c_uint
             self._u32.GetSystemMetrics.argtypes = [ctypes.c_int]
             self._u32.GetSystemMetrics.restype = ctypes.c_int
+            self._u32.GetForegroundWindow.argtypes = []
+            self._u32.GetForegroundWindow.restype = wintypes.HWND
+            self._u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            self._u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            self._u32.GetKeyboardLayout.argtypes = [wintypes.DWORD]
+            self._u32.GetKeyboardLayout.restype = wintypes.HKL
+            self._u32.MapVirtualKeyExW.argtypes = [wintypes.UINT, wintypes.UINT, wintypes.HKL]
+            self._u32.MapVirtualKeyExW.restype = wintypes.UINT
 
     def _send(self, items: Iterable[_INPUT]) -> None:
         arr_list = list(items)
         if not arr_list:
             return
         arr = (_INPUT * len(arr_list))(*arr_list)
-        self._u32.SendInput(len(arr_list), arr, ctypes.sizeof(_INPUT))
+        sent = int(self._u32.SendInput(len(arr_list), arr, ctypes.sizeof(_INPUT)))
+        if sent == len(arr_list):
+            return
+        if sent <= 0:
+            raise OSRejected("Windows blocked input to this administrator window (UIPI)")
+        # Partial delivery: unwind any confirmed key-down events in reverse so no key sticks.
+        unwind: list[_INPUT] = []
+        for it in reversed(arr_list[:sent]):
+            if (
+                it.type == INPUT_KEYBOARD
+                and not (it.ki.dwFlags & KEYEVENTF_KEYUP)
+                and not (it.ki.dwFlags & KEYEVENTF_UNICODE)
+            ):
+                unwind.append(
+                    _INPUT(
+                        type=INPUT_KEYBOARD,
+                        ki=_KEYBDINPUT(
+                            wVk=it.ki.wVk,
+                            wScan=it.ki.wScan,
+                            dwFlags=it.ki.dwFlags | KEYEVENTF_KEYUP,
+                            time=0,
+                            dwExtraInfo=OUR_TAG,
+                        ),
+                    )
+                )
+        if unwind:
+            uarr = (_INPUT * len(unwind))(*unwind)
+            self._u32.SendInput(len(unwind), uarr, ctypes.sizeof(_INPUT))
+        raise InputUncertain(
+            f"Windows only accepted {sent} of {len(arr_list)} input events (partial delivery — do not replay)"
+        )
+
+    def _resolve_key(self, key_name: str) -> tuple[int, int, int]:
+        """Return (vk, scan, base_flags) using the foreground thread's keyboard layout."""
+        norm = key_name.strip().lower()
+        vk = vk_for_key(norm)
+        flags = KEYEVENTF_EXTENDEDKEY if norm in EXTENDED_KEYS else 0
+        scan = 0
+        if vk and hasattr(self._u32, "MapVirtualKeyExW"):
+            try:
+                tid = 0
+                if hasattr(self._u32, "GetForegroundWindow") and hasattr(self._u32, "GetWindowThreadProcessId"):
+                    fg = self._u32.GetForegroundWindow()
+                    if fg:
+                        tid = int(self._u32.GetWindowThreadProcessId(fg, None))
+                hkl = self._u32.GetKeyboardLayout(tid) if hasattr(self._u32, "GetKeyboardLayout") else 0
+                vsc = int(self._u32.MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, hkl))
+                if vsc:
+                    scan = vsc & 0xFF
+                    if (vsc >> 8) in (0xE0, 0xE1):
+                        flags |= KEYEVENTF_EXTENDEDKEY
+            except Exception:
+                pass
+        return vk, scan, flags
+
+    def _send_ctrl_v(self) -> None:
+        ctrl_vk, ctrl_scan, ctrl_flags = self._resolve_key("control")
+        v_vk, v_scan, v_flags = self._resolve_key("v")
+        self._send([
+            _INPUT(type=INPUT_KEYBOARD, ki=_KEYBDINPUT(wVk=ctrl_vk, wScan=ctrl_scan, dwFlags=ctrl_flags, time=0, dwExtraInfo=OUR_TAG)),
+            _INPUT(type=INPUT_KEYBOARD, ki=_KEYBDINPUT(wVk=v_vk, wScan=v_scan, dwFlags=v_flags, time=0, dwExtraInfo=OUR_TAG)),
+            _INPUT(type=INPUT_KEYBOARD, ki=_KEYBDINPUT(wVk=v_vk, wScan=v_scan, dwFlags=v_flags | KEYEVENTF_KEYUP, time=0, dwExtraInfo=OUR_TAG)),
+            _INPUT(type=INPUT_KEYBOARD, ki=_KEYBDINPUT(wVk=ctrl_vk, wScan=ctrl_scan, dwFlags=ctrl_flags | KEYEVENTF_KEYUP, time=0, dwExtraInfo=OUR_TAG)),
+        ])
 
     def _virtual_desktop(self) -> tuple[int, int, int, int]:
         u = self._u32
@@ -216,7 +307,7 @@ class Win32Backend:
                 dx=nx,
                 dy=ny,
                 mouseData=0,
-                dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE_NOCOALESCE,
                 time=0,
                 dwExtraInfo=OUR_TAG,
             ),
@@ -303,22 +394,32 @@ class Win32Backend:
             return
 
         if e.kind in {"key_down", "key_up"}:
-            vk = vk_for_key(e.key)
-            if vk == 0:
-                return
-            flags = KEYEVENTF_KEYUP if e.kind == "key_up" else 0
-            if e.key.strip().lower() in EXTENDED_KEYS:
-                flags |= KEYEVENTF_EXTENDEDKEY
+            norm = e.key.strip().lower()
+            if e.kind == "key_down":
+                vk, scan, base_flags = self._resolve_key(norm)
+                if vk == 0:
+                    return
+                self._held_keys[norm] = (vk, scan, base_flags)
+                flags = base_flags
+            else:
+                held = self._held_keys.pop(norm, None)
+                vk, scan, base_flags = held if held is not None else self._resolve_key(norm)
+                if vk == 0:
+                    return
+                flags = base_flags | KEYEVENTF_KEYUP
             self._send([
                 _INPUT(
                     type=INPUT_KEYBOARD,
-                    ki=_KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=OUR_TAG),
+                    ki=_KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=OUR_TAG),
                 )
             ])
             return
 
         if e.kind == "unicode":
-            units = utf16_code_units(e.text or "")
+            text = e.text or ""
+            if self._use_clipboard_paste and len(text) >= PASTE_MIN_CHARS and paste_win32(text, send_ctrl_v=self._send_ctrl_v):
+                return
+            units = utf16_code_units(text)
             items = []
             for code_unit in units:
                 items.append(

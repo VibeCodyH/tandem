@@ -4,7 +4,31 @@ from __future__ import annotations
 import array
 from collections import deque
 import math
+import re
 from dataclasses import dataclass, field
+
+
+def _norm_word(word: str) -> str:
+    return re.sub(r"^\W+|\W+$", "", word.lower())
+
+
+def join_text(prev: str, curr: str, *, max_overlap: int = 8) -> str:
+    """Merge consecutive overlapping utterance transcripts without duplicating seam words."""
+    prev_s = (prev or "").strip()
+    curr_s = (curr or "").strip()
+    if not prev_s:
+        return curr_s
+    if not curr_s:
+        return prev_s
+    pw = prev_s.split()
+    cw = curr_s.split()
+    pn = [_norm_word(w) for w in pw]
+    cn = [_norm_word(w) for w in cw]
+    limit = min(max_overlap, len(pw), len(cw))
+    for k in range(limit, 0, -1):
+        if pn[-k:] == cn[:k] and any(pn[-k:]):
+            return " ".join(pw + cw[k:])
+    return f"{prev_s} {curr_s}"
 
 
 def rms_dbfs(pcm: bytes) -> float:
@@ -24,6 +48,7 @@ class VADEvent:
     pcm: bytes = b""  # whole utterance so far (speech) or final (end)
     t: float = 0.0  # seconds since stream start
     silent_ms: int = 0  # how much of the end of `pcm` is silence
+    continued: bool = False  # True when split at max_utterance_s while speaker is still talking
 
 
 @dataclass
@@ -34,6 +59,7 @@ class EnergyVAD:
     start_ms: int = 90  # speech needed to open
     hangover_ms: int = 500  # silence needed to close
     max_utterance_s: float = 20.0
+    overlap_s: float = 0.8  # rolling audio kept across max_utterance_s splits so words aren't chopped
     noise_db: float = -60.0
     _voiced_ms: int = 0
     _silent_ms: int = 0
@@ -74,11 +100,18 @@ class EnergyVAD:
         self._buf.extend(pcm)
         self._silent_ms = 0 if voiced else self._silent_ms + ms
         out.append(VADEvent("speech", bytes(self._buf), self._t))
-        if self._silent_ms >= self.hangover_ms or len(self._buf) / 2 / self.rate >= self.max_utterance_s:
-            out.append(VADEvent("end", bytes(self._buf), self._t, self._silent_ms))
+        if self._silent_ms >= self.hangover_ms:
+            out.append(VADEvent("end", bytes(self._buf), self._t, self._silent_ms, continued=False))
             self._active = False
             self._voiced_ms = 0
             self._buf = bytearray()
+            self._pre = []
+        elif len(self._buf) / 2 / self.rate >= self.max_utterance_s:
+            # Speaker is still talking past max_utterance_s: emit this window and
+            # retain `overlap_s` of tail audio so seam words are never lost.
+            out.append(VADEvent("end", bytes(self._buf), self._t, self._silent_ms, continued=True))
+            keep_bytes = int(max(0.0, self.overlap_s) * self.rate) * 2
+            self._buf = bytearray(self._buf[-keep_bytes:]) if keep_bytes else bytearray()
             self._pre = []
         return out
 
