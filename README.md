@@ -14,9 +14,9 @@ Hit one shortcut (or speak a wake word, or raise an eyebrow), say what you want,
 
 ## Why Tandem?
 
-- **Runs on all 3 desktops:** Linux (Hyprland, Sway, X11, plus GNOME/KDE Wayland via `xdg-desktop-portal`), macOS 14+ (Apple Silicon & Intel), and Windows 10/11.
+- **Runs on Linux (daily-tested), plus early preview for macOS & Windows:** Built and live-tested on Linux (Hyprland, Sway, X11), with macOS 14+ and Windows 10/11 backends + GNOME/KDE Wayland portal passing 3-OS CI and looking for real-world hardware testers.
 - **$0 local option that ties paid cloud models:** `Tandem-4B R2` (`2.6 GB` Q4_K_M, Apache-2.0) scores **82/130** on MiniWoB++ — matching paid Claude Haiku (`84/130`) with nothing leaving your machine.
-- **Built for real accessibility:** Pointer-free **Background mode** (`pointer stays yours`), tremor & controller-drift filters, **Show-Me** highlight-only guidance, offline OCR clicking for Canvas/PDFs/games, optional **webcam Face Switches & Semantic Head-Dwell** (`tandem[face]`), full-duplex software echo cancellation, local neural TTS, and **Dual-STT rescue** for dysarthric or heavily accented speech.
+- **Built for real accessibility:** Pointer-free **Background mode** (`pointer stays yours`), tremor & controller-drift filters, **Show-Me** highlight-only guidance, offline OCR clicking for Canvas/PDFs/games, full-duplex software echo cancellation, local neural TTS, **Dual-STT rescue** for soft or accented speech, and an **early-preview** optional webcam Face Switches & Semantic Head-Dwell module (`tandem[face]`).
 - **Privacy & safety by default:** Fail-closed pre-JPEG pixel blackout on password fields & vaults/incognito windows, sticky document-level prompt-injection tainting, `QuietWatch` speaker-spoof defense, verb-named confirmations (*"yes, send"*, *"yes, delete"*), and optional on-device speaker voiceprint lock.
 
 ---
@@ -53,7 +53,7 @@ tandem connect claude-code       # also supports `cursor` and `codex` (add `--uv
 ### Accessibility & Nonverbal Options
 
 - **Background mode (`pointer stays yours`):** Invokes buttons, checkboxes, and fields directly via OS accessibility (`AT-SPI2` / `AXUIElement` / Windows UI Automation) without hijacking your mouse pointer.
-- **Optional Webcam Face Switches & Semantic Head-Dwell (`pip install 'tandem[face]'`):** Maps MediaPipe's 52 ARKit blendshapes with hold debounce and asymmetric wink guards (natural two-eye blinks never misfire):
+- **Optional Webcam Face Switches & Semantic Head-Dwell (`pip install 'tandem[face]'`, Early Preview — needs real-webcam testing):** Maps MediaPipe's 52 ARKit blendshapes with hold debounce and asymmetric wink guards (natural two-eye blinks never misfire):
   - **Mouth open** → silent emergency **Stop**
   - **Eyebrow raise** → **Confirm / Wake**
   - **Left wink** → **Click** · **Right wink** → **Cancel / No**
@@ -151,9 +151,9 @@ tandem app
 ```
 
 **Platform coverage:**
-- **Linux:** Hyprland, Sway, X11, plus zero-root GNOME/KDE Wayland input & idle support via `xdg-desktop-portal` (`RemoteDesktop` + `ScreenCast` + `Mutter.IdleMonitor`). Numbered controls via `AT-SPI2` (`PyGObject` or pure-Python `jeepney` fallback) + offline OCR fallback.
-- **macOS (Apple Silicon & Intel, macOS 14+):** ScreenCaptureKit capture, Quartz CGEvent input + double-`Esc`/stop-on-touch tap, OS-native `cmd+*` shortcuts, `AXUIElement` numbered controls, and Apple Vision offline OCR.
-- **Windows (Windows 10/11):** DPI-aware `mss` capture, Win32 `SendInput` + zero-gap low-level hooks, Windows **UI Automation** (with Job-Object-supervised `1.1 s` out-of-process watchdog), native `System.Speech` / `sherpa-onnx` TTS, and Startup folder autostart (`tandem autostart on`).
+- **Linux (live-tested):** Hyprland, Sway, X11, plus **early-preview** zero-root GNOME/KDE Wayland input & idle support via `xdg-desktop-portal` (`RemoteDesktop` + `ScreenCast` + `Mutter.IdleMonitor`). Numbered controls via `AT-SPI2` (`PyGObject` or pure-Python `jeepney` fallback) + offline OCR fallback.
+- **macOS (Early Preview — Apple Silicon & Intel, macOS 14+):** ScreenCaptureKit capture, Quartz CGEvent input + double-`Esc`/stop-on-touch tap, OS-native `cmd+*` shortcuts, `AXUIElement` numbered controls, and Apple Vision offline OCR. (`Tandem-4B-R2` live-verified on Apple Silicon Metal; desktop GUI/voice testers welcome!)
+- **Windows (Early Preview — Windows 10/11):** DPI-aware `mss` capture, Win32 `SendInput` + zero-gap low-level hooks, Windows **UI Automation** (with Job-Object-supervised `1.1 s` out-of-process watchdog), native `System.Speech` / `sherpa-onnx` TTS, and Startup folder autostart (`tandem autostart on`). (CI-verified on `windows-latest`; real-hardware testers welcome!)
 
 ### Everyday shortcuts (Hyprland)
 
