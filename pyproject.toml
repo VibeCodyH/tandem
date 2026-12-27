@@ -41,6 +41,7 @@ dependencies = [
 [project.optional-dependencies]
 ui = ["PySide6-Essentials>=6.6.0"]
 voice = ["sounddevice>=0.4.6"]
+face = ["mediapipe>=0.10.14", "opencv-python-headless>=4.9.0"]
 dev = ["pytest>=8.0.0"]
 
 [project.scripts]
