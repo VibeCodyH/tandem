@@ -163,8 +163,11 @@ class Brain:
         selection_info: Callable[[], SelectionInfo | None] | None = None,
         document_texts: Callable[[], list[str]] | None = None,
         clipboard_counter: Callable[[], int | None] | None = None,
+        fallback_provider: Provider | None = None,
     ):
         self.provider = provider
+        self.fallback_provider = fallback_provider
+        self._escalate_next = False
         # Pointer lane for `point "..."` lines; None = not available here.
         self.pointer = pointer
         # Numbered list of what is on screen; None = the planner works from the picture alone.
@@ -864,13 +867,21 @@ class Brain:
             self.space, pointer=self.pointer is not None, controls=self.controls is not None)
         messages = [Message("system", system), *self._talk_so_far(), Message("user", context + listed)]
         done_before = len(self.confirmed)
+        active_provider = self.provider
+        escalated = False
+        if self._escalate_next and self.fallback_provider is not None:
+            active_provider = self.fallback_provider
+            self._escalate_next = False
+            escalated = True
+            self.print(f"turn {turn}: escalating to fallback provider {active_provider.name}")
+            self._log("escalated_to_fallback", turn=turn, provider=active_provider.name)
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
-            f"{'controls-only (no image)' if skip_img else f'{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB'} -> {self.provider.name}"
+            f"{'controls-only (no image)' if skip_img else f'{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB'} -> {active_provider.name}"
         )
         # The names of everything on screen stay out of the log.
         self._log("turn", turn=turn, frame_seq=frame.seq, frame_t=frame.t, request_t=request_t, context=context,
-                  controls=len(spots), skipped_image=skip_img, tainted=self.gate.tainted)
+                  controls=len(spots), skipped_image=skip_img, tainted=self.gate.tainted, escalated=escalated)
 
         parser = LineParser(width=frame.width, height=frame.height, space=self.space, controls=spots)
         queue: asyncio.Queue = asyncio.Queue()
@@ -901,7 +912,7 @@ class Brain:
         if self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
         offered = {"tools": self.tools} if self.tools else {}
-        stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens, **offered)
+        stream = active_provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens, **offered)
         line_start: float | None = None
         stopped = refused = False
         typed: set[str] = set()
@@ -991,7 +1002,7 @@ class Brain:
                     await aclose()
                 except Exception:
                     pass
-        pt = getattr(self.provider, "timing", None)
+        pt = getattr(active_provider, "timing", None)
         ttft = None
         if pt is not None and pt.first_token_at is not None:
             ttft = (pt.first_token_at - pt.request_start) * 1000
@@ -1013,6 +1024,7 @@ class Brain:
                 turn,
                 Message("user", context, images=() if skip_img else (frame,)),
                 self.confirmed[done_before:],
+                provider=active_provider,
             )
             self._forecast.observe(getattr(pt, "input_tokens", None))
             if self._forecast.should_compact(turn=turn, talk_len=len(self._talk)):
@@ -1035,7 +1047,7 @@ class Brain:
                     pinned_utterances=comp.pinned_count,
                     tokens_before=getattr(pt, "input_tokens", None),
                 )
-            if getattr(self.provider, "had_bad_json", False):
+            if getattr(active_provider, "had_bad_json", False):
                 self.feedback.append(
                     "One tool call had invalid JSON arguments and did not run; check the screenshot before retrying."
                 )
@@ -1052,16 +1064,17 @@ class Brain:
         # fill in clocks, and the loop waits for the screen to react itself.
         return n_cmds, stopped
 
-    def _remember_turn(self, turn: int, asked: Message, results: list[str]) -> None:
+    def _remember_turn(self, turn: int, asked: Message, results: list[str], *, provider: Provider | None = None) -> None:
         """Computer-use models learned on a running conversation: screenshot,
         their own call, its result, the next screenshot. Shown only a summary
         of what they did, they do it again. A turn without a call is left out:
         small models that read such an answer of theirs copy it to the end."""
-        calls = tuple({**c, "id": f"call_{turn}_{i}"} for i, c in enumerate(getattr(self.provider, "last_calls", None) or []))
+        src = provider or self.provider
+        calls = tuple({**c, "id": f"call_{turn}_{i}"} for i, c in enumerate(getattr(src, "last_calls", None) or []))
         if not calls:
             return
         answers = results if len(results) == len(calls) else ["; ".join(results) or "nothing was done"] * len(calls)
-        self._talk.append([asked, Message("assistant", getattr(self.provider, "last_said", ""), calls=calls),
+        self._talk.append([asked, Message("assistant", getattr(src, "last_said", ""), calls=calls),
                            *(Message("tool", r, call_id=c["id"]) for c, r in zip(calls, answers))])
 
     def _talk_so_far(self) -> list[Message]:
@@ -1111,6 +1124,8 @@ class Brain:
             )
             if self._same_turns == SAME_AGAIN and not self.extra_images:
                 self._look_closer(acts[-1])
+            if self.fallback_provider is not None:
+                self._escalate_next = True
             return
         # Detect A -> B -> A -> B oscillation across the last 4 turns
         if (
@@ -1125,6 +1140,8 @@ class Brain:
                 "You are oscillating back and forth between the same two actions (A -> B -> A -> B) without progress. "
                 "Stop repeating those two steps; try a different control or keyboard shortcut."
             )
+            if self.fallback_provider is not None:
+                self._escalate_next = True
 
     async def _replan_watch(self, request_t: float) -> None:
         """Mid-stream stale-plan detection: an unexpected screen change (not

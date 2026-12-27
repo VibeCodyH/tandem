@@ -90,10 +90,57 @@ def _plain(name: str) -> str:
 
 
 NEGATION = re.compile(r"\b(?:do not|don't|dont|not|never|without|no)\b")
+_ORDINAL_MAP = {
+    "first": 0, "1st": 0,
+    "second": 1, "2nd": 1,
+    "third": 2, "3rd": 2,
+    "fourth": 3, "4th": 3,
+    "fifth": 4, "5th": 4,
+    "last": -1,
+}
+_ORDINAL_PREFIX = re.compile(
+    r"^(?:the\s+)?(?P<ord>first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|last)\s+(?P<rest>.+)$",
+    re.I,
+)
+_SPATIAL_SUFFIX = re.compile(
+    r"^(?P<rest>.+?)\s+(?:in|on|at)\s+(?:the\s+)?(?P<loc>top\s+left|top\s+right|bottom\s+left|bottom\s+right|top|bottom|left|right)(?:\s+(?:corner|side|half))?$",
+    re.I,
+)
+_SPATIAL_PREFIX = re.compile(
+    r"^(?:the\s+)?(?P<loc>top\s+left|top\s+right|bottom\s+left|bottom\s+right|top|bottom|left|right)\s+(?P<rest>.+)$",
+    re.I,
+)
 
 
-def match_name(targets: list[Target], what: str) -> list[Target]:
-    """The targets a spoken name can mean, best kind of match only."""
+def _apply_spatial_filter(matches: list[Target], loc: str | None) -> list[Target]:
+    if not loc or len(matches) <= 1:
+        return matches
+    tokens = set(loc.lower().split())
+    xs = [t.center[0] for t in matches]
+    ys = [t.center[1] for t in matches]
+    mid_x = (min(xs) + max(xs)) / 2.0
+    mid_y = (min(ys) + max(ys)) / 2.0
+    filtered = matches
+    if "left" in tokens and min(xs) != max(xs):
+        cand = [t for t in filtered if t.center[0] <= mid_x]
+        if cand:
+            filtered = cand
+    elif "right" in tokens and min(xs) != max(xs):
+        cand = [t for t in filtered if t.center[0] >= mid_x]
+        if cand:
+            filtered = cand
+    if "top" in tokens and min(ys) != max(ys):
+        cand = [t for t in filtered if t.center[1] <= mid_y]
+        if cand:
+            filtered = cand
+    elif "bottom" in tokens and min(ys) != max(ys):
+        cand = [t for t in filtered if t.center[1] >= mid_y]
+        if cand:
+            filtered = cand
+    return filtered
+
+
+def _match_plain_name(targets: list[Target], what: str) -> list[Target]:
     said = _plain(what)
     tries = [said]
     if KIND_WORDS.search(said):
@@ -118,6 +165,50 @@ def match_name(targets: list[Target], what: str) -> list[Target]:
             if inside:
                 return inside
     return []
+
+
+def match_name(targets: list[Target], what: str) -> list[Target]:
+    """The targets a spoken name can mean, best kind of match only.
+
+    Supports ordinal & spatial disambiguation (e.g. "second Delete in top left",
+    "last Save", "top right Close") when the literal label isn't an exact match.
+    """
+    direct = _match_plain_name(targets, what)
+    if direct:
+        return direct
+
+    raw = clean(what)
+    ordinal_idx: int | None = None
+    loc: str | None = None
+
+    m_suf = _SPATIAL_SUFFIX.match(raw)
+    if m_suf:
+        loc = m_suf.group("loc")
+        raw = m_suf.group("rest").strip()
+    m_ord = _ORDINAL_PREFIX.match(raw)
+    if m_ord:
+        ordinal_idx = _ORDINAL_MAP[m_ord.group("ord").lower()]
+        raw = m_ord.group("rest").strip()
+    if loc is None:
+        m_pre = _SPATIAL_PREFIX.match(raw)
+        if m_pre:
+            loc = m_pre.group("loc")
+            raw = m_pre.group("rest").strip()
+    if ordinal_idx is None and loc is None:
+        return []
+
+    found = _match_plain_name(targets, raw)
+    if not found:
+        return []
+    found = sorted(found, key=lambda t: (round(t.center[1] / 24), t.center[0]))
+    found = _apply_spatial_filter(found, loc)
+    if ordinal_idx is not None:
+        if ordinal_idx == -1:
+            return [found[-1]]
+        if 0 <= ordinal_idx < len(found):
+            return [found[ordinal_idx]]
+        return []
+    return found
 
 
 def cells(rect: Rect) -> list[Rect]:

@@ -60,6 +60,7 @@ CONFIG_PATHS = [
 @dataclass
 class Config:
     provider: str = "openrouter:google/gemini-3.1-flash-lite"
+    fallback_provider: str = ""  # optional stronger model used for 1 turn when fast 4B gets stuck
     decider: str = "openai:gpt-6-luna"
     dry_run: bool = True
 

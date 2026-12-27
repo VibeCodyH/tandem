@@ -324,6 +324,12 @@ def read_window(win: WindowInfo | None = None, *, budget_s: float = 1.2) -> Read
     try:
         A = _atspi()
     except Exception:
+        from .atspi_jeepney import is_available as _jeepney_ok, read_window_jeepney
+
+        if _jeepney_ok():
+            jeep_targets = _on_screen(read_window_jeepney(win, budget_s=budget_s))
+            if jeep_targets:
+                return Reading(jeep_targets, win, "")
         return Reading(window=win, problem="this computer's accessibility service is not running. `tandem doctor` can say more")
     deadline = time.monotonic() + budget_s
     with _lock:
