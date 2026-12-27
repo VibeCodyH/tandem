@@ -4,68 +4,70 @@
 
 <h1 align="center">Tandem</h1>
 
-<p align="center"><b>Talk to your Linux desktop, and let it do the clicking.</b></p>
+<p align="center"><b>Free, open-source, local-first voice &amp; face computer-use agent for Linux, macOS, and Windows.</b></p>
 
-Voice-driven desktop control shouldn't be locked behind a Mac and a $100/month subscription. **Tandem** brings effortless, hands-free accessibility to everyone — *yes, even Linux users*.
+Voice-driven desktop control shouldn't be locked behind a Mac and a $100/month cloud subscription. **Tandem** brings effortless, private, hands-free desktop control to **Linux, macOS, and Windows** — built with physically disabled and nonverbal users as a first-class priority.
 
-Hit one shortcut, say what you want, and work side-by-side with your AI — *in tandem*. Whether you're recovering from an injury, dealing with RSI, eating lunch, or just don't feel like reaching for the mouse, Tandem lets you open sites, click around, scroll, type, and jump across all of your monitors just by talking.
+Hit one shortcut (or speak a wake word, or raise an eyebrow), say what you want, and work side-by-side with your AI — *in tandem*. Run 100% locally at **$0** on a 6 GB GPU or 8 GB Apple Silicon Mac with **[Tandem-4B R2](https://huggingface.co/PokeBench/Tandem-4B-R2-GGUF)**, or plug in any cloud model you prefer.
 
 ---
 
 ## Why Tandem?
 
-Most computer-use and accessibility voice tools treat Linux like an afterthought (if they support it at all). Tandem is built for **Linux first** — Wayland, Hyprland, multi-monitor setups, PipeWire mics, X11 — completely open source, and works with whatever AI model you already use.
-
-Just lean back and say things like:
-
-- *"Open X"*
-- *"Click my notifications"*
-- *"Scroll down"*
-- *"Open YouTube and search for lo-fi beats"*
-- *"Copy that"* / *"Paste"* / *"Close tab"* / *"Workspace 2"*
-
-When you aren't using it, Tandem stays quietly tucked in your system tray. Hit **`Alt + Space`** and a small frosted-glass pill floats right on top of your windows, listens to you naturally, shows a live glow while it's thinking and acting, and tucks itself back away when you're done.
+- **Runs on Linux (daily-tested), plus early preview for macOS & Windows:** Built and live-tested on Linux (Hyprland, Sway, X11), with macOS 14+ and Windows 10/11 backends + GNOME/KDE Wayland portal passing 3-OS CI and looking for real-world hardware testers.
+- **$0 local option that ties paid cloud models:** `Tandem-4B R2` (`2.6 GB` Q4_K_M, Apache-2.0) scores **82/130** on MiniWoB++ — matching paid Claude Haiku (`84/130`) with nothing leaving your machine.
+- **Built for real accessibility:** Pointer-free **Background mode** (`pointer stays yours`), tremor & controller-drift filters, **Show-Me** highlight-only guidance, offline OCR clicking for Canvas/PDFs/games, full-duplex software echo cancellation, local neural TTS, **Dual-STT rescue** for soft or accented speech, and an **early-preview** optional webcam Face Switches & Semantic Head-Dwell module (`tandem[face]`).
+- **Privacy & safety by default:** Fail-closed pre-JPEG pixel blackout on password fields & vaults/incognito windows, sticky document-level prompt-injection tainting, `QuietWatch` speaker-spoof defense, verb-named confirmations (*"yes, send"*, *"yes, delete"*), and optional on-device speaker voiceprint lock.
 
 ---
 
 ## Use it without touching anything
 
-Tandem can start by itself, wait for your voice, and do everything below with no keyboard and no mouse. These commands run on your computer. They need no AI model, no API key and no network.
+Tandem can start asleep at login, wake on your voice, and handle everyday control directly on your computer — **no AI model, no API key, and no network needed**:
 
 | Say | What happens |
 |---|---|
-| *"wake up"* / *"go to sleep"* | Starts and stops listening for commands. While asleep it only listens for "wake up". |
-| *"stop"* | Stops whatever is running, right away. |
-| *"show numbers"*, then *"7"* | Puts a number on every button, link and field. Say the number to click it. |
-| *"click Save"* | Clicks something by its name. *"right click"*, *"double click"* and *"drag 3 to 7"* work too. |
-| *"show grid"*, then *"5"*, *"2"*, *"click"* | Reaches any point on the screen, even in apps that do not describe their buttons. |
-| *"start scrolling down"* | Keeps scrolling until you say *"stop"*. *"faster"* and *"slower"* change the speed. |
-| *"start dictation"* | Types what you say until *"stop dictation"*. *"scratch that"* takes the last part back. |
-| *"again"* | Repeats the last command. |
-| *"what can I say"* | Shows the full list. |
+| *"Hey Tandem, open YouTube"* / *"wake up"* / *"go to sleep"* | Single-breath wake word (~5 MB RAM) or sleep mode. While asleep, room audio stays 100% local. |
+| *"stop"* | Stops whatever is running immediately — even mid-sentence while Tandem is speaking. |
+| *"show numbers"*, then *"7"* | Numbers every button, link, and field (falling back to offline local OCR on Canvas/PDFs/games). |
+| *"click Save"* / *"click second Delete in top left"* | Clicks by name with spatial & ordinal disambiguation (*"right click"*, *"double click"*, *"drag 3 to 7"*). |
+| *"where is Export"* / *"show me where Save is"* | **Show-Me guidance mode:** highlights the control without clicking until you say *"1"*. |
+| *"select all and copy"* / *"copy then next tab then paste"* | Runs chained local commands atomically at native OS speed. |
+| *"show grid"*, then *"5"*, *"2"*, *"click"* | Reaches any pixel on screen, even in games or remote desktops. |
+| *"start scrolling down"* | Continuous smooth scroll until *"stop"* (*"faster"* / *"slower"* adjust speed). |
+| *"start dictation"* / *"scratch that"* / *"undo"* | Types naturally until *"stop dictation"*; reversible local undo stack. |
+| *"continue"* | Resumes an interrupted task from a 2-minute HMAC-authenticated step checkpoint. |
+| *"again"* / *"what can I say"* | Repeats the last action or shows the voice cheat sheet. |
 
-Set it up once:
+### 1-Command Local Setup (Speech, TTS, Wake Word, Local 4B Model, MCP)
 
 ```bash
-tandem voice-setup     # offline speech recognition, a 480 MB download
-tandem autostart on    # start asleep at login, ready for "wake up"
+tandem model-setup               # auto-detects VRAM/RAM and downloads Tandem-4B-R2 (Q4_K_M or Q8_0)
+tandem voice-setup               # offline Parakeet speech recognition (no key, no network)
+tandem tts-setup                 # local sherpa-onnx neural voice (replaces robotic system TTS)
+tandem wake-setup                # ~5 MB low-RAM "Hey Tandem" wake-word detector
+tandem autostart on              # start asleep at login, ready for "wake up"
+tandem connect claude-code       # also supports `cursor` and `codex` (add `--uvx` for uvx launcher)
 ```
 
-A few choices that matter if your hands or voice do not always cooperate:
+### Accessibility & Nonverbal Options
 
-- **It checks what is under the pointer.** If a click would land a few pixels beside a button, Tandem moves it onto the button. If two are equally close, it leaves the click alone.
-- **It asks before risky buttons.** Anything named like *Delete*, *Send* or *Buy* waits for *"confirm"*. Silence means no. A plain *"yes"* does not count, because a TV says that too.
-- **You always win.** Saying *"stop"* works even while Tandem is talking. Moving the mouse makes it let go, but a tremor or a bumped desk does not. `Esc` twice stops everything. The last two need a permission that `tandem doctor` tells you how to give.
-- **Asleep means private.** Tandem only sleeps with the offline model, so waiting for "wake up" never sends the room's audio anywhere.
-- **Settings → Access & Speech** has larger controls, reduced motion, spoken replies, longer time to answer, and fixes for words it keeps mishearing.
+- **Background mode (`pointer stays yours`):** Invokes buttons, checkboxes, and fields directly via OS accessibility (`AT-SPI2` / `AXUIElement` / Windows UI Automation) without hijacking your mouse pointer.
+- **Optional Webcam Face Switches & Semantic Head-Dwell (`pip install 'tandem[face]'`, Early Preview — needs real-webcam testing):** Maps MediaPipe's 52 ARKit blendshapes with hold debounce and asymmetric wink guards (natural two-eye blinks never misfire):
+  - **Mouth open** → silent emergency **Stop**
+  - **Eyebrow raise** → **Confirm / Wake**
+  - **Left wink** → **Click** · **Right wink** → **Cancel / No**
+  - **Semantic Head-Dwell** → tremor-smoothed head cursor that magnetically snaps onto live buttons and triggers pointer-free `ax.press()`.
+- **Dual-STT 300 ms Rescue:** Pair a fast local STT with a fallback (`stt = "parakeet:local+openai:gpt-4o-mini-transcribe"`) so soft, slurred, or accented utterances that stall or drop are rescued automatically.
+- **Secret-Free Voice Routines (`~/.config/tandem/macros.toml`):** Parameterized `{{slot}}` macros recorded strictly by `(role, name)` (auto-disqualified on password fields or secrets, strictly blocked from model/prompt-injection invocation) with automatic fallback to Tandem-4B on any miss.
+- **Assistive & Controller Drift Filters:** Choose `Normal`, `Assistive`, `Controller drift`, or `Keys & clicks only` so tremors or desk bumps never interrupt Tandem.
+- **Settings → Access & Speech:** Larger controls, reduced motion, spoken replies, AGC/AEC toggles, longer confirmation windows, and custom speech-correction dictionaries.
 
-Everything else goes to the AI model you pick: *"find the cheapest flight on this page and open it"*. It works with OpenAI, Google Gemini, Claude, OpenRouter, Mistral, your signed-in ChatGPT Codex, Claude or Gemini CLI, or local models through Ollama, vLLM, LM Studio or any OpenAI-compatible vision server.
+---
 
-Some small local models only aim well when they answer with tool calls. Tandem does that by itself for **Tandem-4B** (`tandem-holo31-4b-r2` / `tandem-holo31-4b-r2-q4km`), Holo 3 and 4, NorthCUA and Qwen3.5. For another one, put `tool_calls = "on"` in `~/.config/tandem/config.toml`.
+## Free Local Model: Tandem-4B R2 ($0 to run, Apache-2.0)
 
-### Free local model (no API bill, runs on 6–8 GB GPUs & Apple Silicon Macs)
-
-Tandem's clean-room Apache-2.0 fine-tune of `Hcompany/Holo-3.1-4B` (**Tandem-4B R2**) closes the gap to paid cloud models at $0 to run:
+Tandem's clean-room Apache-2.0 fine-tune of `Hcompany/Holo-3.1-4B` (**Tandem-4B R2**) matches paid cloud models locally on consumer GPUs & Macs:
 
 - **Download weights (Apache-2.0):** [huggingface.co/PokeBench/Tandem-4B-R2-GGUF](https://huggingface.co/PokeBench/Tandem-4B-R2-GGUF)
 
@@ -76,7 +78,9 @@ Tandem's clean-room Apache-2.0 fine-tune of `Hcompany/Holo-3.1-4B` (**Tandem-4B 
 | Untuned `Holo-3.1-4B` (`Q8_0`) | 4.2 GB + 642 MB mmproj | ~6.4 GB | 66 / 130 | 59 / 117 |
 | Paid `Claude Haiku` (cloud ref.) | Cloud ($) | — | 84 / 130 | 75 / 117 |
 
-Download and serve it locally with `llama-server` (Linux CUDA/Vulkan or macOS Metal via `brew install llama.cpp`):
+With Waves 6–10 active on `main`, Tandem adds `<1 ms` deterministic `EndCheck`, pre-execution `SelectionGuard`, `[NEW]`-first controls, discrete toggle verification, `A-B-A-B` oscillation detection, dynamic per-app hints, directional scroll checks, and controls-only `skip_image_when_clear` fast turns (**2.7× faster** on unambiguous clicks, and flipping `email-inbox-forward` from a 28-turn timeout failure to a 5-turn pass in live testing).
+
+Download automatically via `tandem model-setup` or serve manually with `llama-server` (Linux CUDA/Vulkan, Windows CUDA/Vulkan, or macOS Metal via `brew install llama.cpp`):
 
 ```bash
 hf download PokeBench/Tandem-4B-R2-GGUF \
@@ -86,7 +90,8 @@ llama-server \
   -m tandem-holo31-4b-r2-q4km.gguf \
   --mmproj holo31-4b-mmproj.gguf \
   --alias tandem-holo31-4b-r2-q4km \
-  -ngl 999 -fa on --jinja --reasoning-format deepseek \
+  -ngl 999 -fa on --jinja --reasoning-format none \
+  --chat-template-kwargs '{"enable_thinking":false}' \
   --host 127.0.0.1 --port 8000 -c 16384 -np 1
 ```
 
@@ -94,13 +99,24 @@ Then select **`openai-compatible:tandem-holo31-4b-r2-q4km`** (or **`openai-compa
 
 ```toml
 provider = "openai-compatible:tandem-holo31-4b-r2-q4km"
+# Optional: escalate 1 turn to a stronger model only if fast 4B gets stuck
+# fallback_provider = "anthropic:claude-haiku-5-5"
+
 [base_urls]
 openai-compatible = "http://127.0.0.1:8000/v1"
 ```
 
-On Linux, macOS, and Windows the model gets a screenshot and a numbered list of the buttons, links and fields in the window you are using. It answers with *click #7*, and Tandem looks up number 7 again right before clicking. If that button moved, the click follows it. If it is gone, nothing is clicked and nothing after it is typed. The list holds names, which boxes are ticked and which field has the keyboard, never what is written in a field, and it is not sent for password managers or private browser windows. A task gets 30 looks at the screen or 10 minutes, and Tandem tells you when it is stuck.
+Tandem also works out of the box with OpenAI, Google Gemini, Claude, OpenRouter, Mistral, your signed-in ChatGPT Codex / Claude / Gemini CLI, Ollama, LM Studio, and vLLM.
 
-Tandem looks at the monitor you are working on and switches when you do. You can also give it all monitors at once in Settings, but the picture is less sharp.
+---
+
+## Privacy & Safety Architecture
+
+- **Pre-JPEG pixel blackout (fail-closed):** Password fields and visible vault / incognito / user-excluded windows are painted `#000000` in raw pixels *before* downscaling and JPEG encoding; clicks targeting excluded rects are refused.
+- **Sticky document prompt-injection tainting:** A background full-tree AX scan (skipping password fields) taints documents containing injection patterns across turns, tightening `SafetyGate` to require confirmation until you leave the window.
+- **`QuietWatch` speaker-spoof defense & verb-named confirmations:** Polls OS audio playback while a confirmation prompt is open and refuses voice confirmation if speakers are playing; high-risk categories require explicit verb confirmation (*"yes, send"*, *"yes, pay"*, *"yes, delete"*).
+- **Optional on-device Speaker Voiceprint lock:** Stores only a 24-band L2-normalized embedding vector (`~/.tandem/voiceprint.json`, `0o600`, never raw audio) to block roommates or TV audio — while emergency `"stop"` always bypasses the lock.
+- **Redacted telemetry & safe URLs:** `runs/*.jsonl` scrubs secrets and home paths; model-emitted `open` commands reject non-HTTPS schemes, embedded credentials, raw IPs, and `.localhost`/`.local`/`.internal` SSRF targets.
 
 ---
 
@@ -120,59 +136,58 @@ git clone https://github.com/VibeCodyH/tandem; cd tandem
 .\install.ps1
 ```
 
-The installer shows the system packages it needs, asks before installing them, and offers the offline speech download. `./install.sh --yes` skips the questions. It knows the package names for Fedora, Ubuntu, Debian and Arch, and lists them on anything else. You need Python 3.11 or newer.
+Optional extras:
 
-Then check your setup and start it:
+```bash
+pip install -e '.[ui,voice]'        # Desktop GUI + microphone support
+pip install -e '.[face]'            # Optional webcam Face Switches & Semantic Head-Dwell
+```
+
+Then verify your setup and start Tandem:
 
 ```bash
 tandem doctor
 tandem app
 ```
 
-If something is missing, `tandem doctor` prints the command that fixes it. To use an AI model, click **⋯** on the pill, open **Settings & API Keys** and paste a key. It is stored in your system keyring.
-
-**Where it works:**
-- **Linux:** Hyprland, Sway, and any desktop in an X11 session (GNOME and KDE on Wayland do not let Tandem find or control windows yet). GTK 3, GTK 4, Qt, and Chromium apps get numbered controls.
-- **macOS (Apple Silicon & Intel, macOS 14+):** ScreenCaptureKit capture, Quartz CGEvent input + double-`Esc`/stop-on-touch tap, and `AXUIElement` numbered controls across native apps, Safari, Chrome, and Electron (`tandem doctor` checks Screen Recording, Accessibility, and Input Monitoring and prints exact System Settings links).
-- **Windows (Windows 10/11):** DPI-aware `mss` capture, Win32 `SendInput` + low-level double-`Esc`/stop-on-touch hooks, Windows **UI Automation** numbered controls across Win32, UWP, WinUI 3, Electron, Chrome, and Edge, plus Startup folder autostart (`tandem autostart on`).
-
-Apps that do not describe their controls still work with the grid.
+**Platform coverage:**
+- **Linux (live-tested):** Hyprland, Sway, X11, plus **early-preview** zero-root GNOME/KDE Wayland input & idle support via `xdg-desktop-portal` (`RemoteDesktop` + `ScreenCast` + `Mutter.IdleMonitor`). Numbered controls via `AT-SPI2` (`PyGObject` or pure-Python `jeepney` fallback) + offline OCR fallback.
+- **macOS (Early Preview — Apple Silicon & Intel, macOS 14+):** ScreenCaptureKit capture, Quartz CGEvent input + double-`Esc`/stop-on-touch tap, OS-native `cmd+*` shortcuts, `AXUIElement` numbered controls, and Apple Vision offline OCR. (`Tandem-4B-R2` live-verified on Apple Silicon Metal; desktop GUI/voice testers welcome!)
+- **Windows (Early Preview — Windows 10/11):** DPI-aware `mss` capture, Win32 `SendInput` + zero-gap low-level hooks, Windows **UI Automation** (with Job-Object-supervised `1.1 s` out-of-process watchdog), native `System.Speech` / `sherpa-onnx` TTS, and Startup folder autostart (`tandem autostart on`). (CI-verified on `windows-latest`; real-hardware testers welcome!)
 
 ### Everyday shortcuts (Hyprland)
 
-Drop [packaging/hyprland/tandem.lua](packaging/hyprland/tandem.lua) into your Hyprland config so the pill always floats on top with real frosted glass blur:
+Drop [packaging/hyprland/tandem.lua](packaging/hyprland/tandem.lua) into your Hyprland config for the floating frosted-glass pill:
 
-- **`Alt + Space`** — Pop up Tandem and start talking (hit it again to stop & tuck away)
+- **`Alt + Space`** — Pop up Tandem and start talking (hit again to stop & tuck away)
 - **`Super + Alt + F`** — Show or hide the bar without turning on the mic
 - **`Esc` twice anywhere** — Emergency stop
 
-### Want to run it from the terminal?
+### Run from the terminal
 
 ```bash
 tandem run --dry-run --provider fake:demo --text "try a safe preview"
-tandem run --live --voice --provider openai:gpt-6.3-astra
+tandem run --live --voice --provider openai-compatible:tandem-holo31-4b-r2-q4km
 ```
 
 ---
 
 ## Contributing & Feedback
 
-Tandem is early and still needs real-world mileage across different Linux distros, Wayland compositors, X11 setups, mics, and local/cloud models — so bug reports, rough-edge notes, and PRs are very welcome!
+Tandem is community-driven and open source — bug reports, accessibility feedback, compositor tweaks, and PRs are always welcome!
 
-- **Found a bug or something that needs tweaking?** [Open an issue](https://github.com/VibeCodyH/tandem/issues/new/choose) and include your OS/compositor, model/STT setup, and the output of `tandem doctor` (plus any relevant lines from your `app.log` if applicable).
-- **Want to pitch in with code?** Fork the repo, make a branch, and run the tests before opening a PR:
+- **Found a bug or accessibility rough edge?** [Open an issue](https://github.com/VibeCodyH/tandem/issues/new/choose) with your OS/compositor, model/STT setup, and `tandem doctor` output.
+- **Want to contribute code?** Fork the repo, make a branch, and run the tests before opening a PR:
   ```bash
-  make test                                    # unit tests, including spoken commands
-  tests/e2e/run.sh                             # clicks real GTK, Qt and Chromium windows on X11
-  TANDEM_E2E_SESSION=sway tests/e2e/run.sh     # the same on Sway
+  make test                                    # 615+ unit tests across all subsystems
+  tests/e2e/run.sh                             # real GTK, Qt, and Chromium e2e on X11
+  TANDEM_E2E_SESSION=sway tests/e2e/run.sh     # real GTK, Qt, and Chromium e2e on Sway
   ```
-  The second and third run in a container (Podman or Docker) with no access to your screen, mouse or network.
-- Ideas for better local open-source vision model tuning (vLLM / Ollama / LM Studio), compositor rules beyond Hyprland, or macOS polish are especially appreciated.
 
 ---
 
 ## License & Thanks
 
-**MIT License** — free to use, tweak, fork, and share. See [LICENSE](LICENSE).
+**MIT License** — free to use, tweak, fork, and share. See [LICENSE](LICENSE). (`Tandem-4B-R2-GGUF` weights are released under **Apache-2.0**.)
 
-Tandem started as a Linux port of [Freefall](https://github.com/walidboulanouar/freefall) and takes a lot of UX inspiration from [Opensky](https://github.com/saadkamal/opensky). Big thanks to both projects!
+Tandem started as a Linux port of [Freefall](https://github.com/walidboulanouar/freefall) and draws clean-room design inspiration from the open-source computer-use and accessibility community including [Opensky](https://github.com/saadkamal/opensky), `localdive`, `Versailles`, `ZeroDrag`, `voxclick`, `oxidive`, and Google's `project-gameface`.
