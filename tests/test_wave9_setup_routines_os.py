@@ -69,9 +69,12 @@ WIN = WindowInfo(pid=7777, app="DemoApp", title="Workspace", x=100, y=50, w=1000
 def test_recommend_tandem_quant_tiers():
     r_6gb = recommend_tandem_quant(HardwareProfile("linux", 16.0, 6.0, gpu_name="RTX 3060"))
     assert r_6gb.quant == "Q4_K_M" and r_6gb.gpu_layers == -1
+    assert r_6gb.model_file == "tandem-holo31-4b-r2-q4km.gguf"
+    assert r_6gb.mmproj_file == "holo31-4b-mmproj.gguf"
 
     r_12gb = recommend_tandem_quant(HardwareProfile("win32", 32.0, 12.0, gpu_name="RTX 4070"))
     assert r_12gb.quant == "Q8_0" and r_12gb.gpu_layers == -1
+    assert r_12gb.model_file == "tandem-holo31-4b-r2.gguf"
 
     r_mac16 = recommend_tandem_quant(HardwareProfile("darwin", 16.0, 12.0, unified_memory=True))
     assert r_mac16.quant == "Q8_0" and r_mac16.gpu_layers == -1
