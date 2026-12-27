@@ -39,21 +39,21 @@ MODELS_DIR = HOME / "models" / "tandem-4b-r2"
 HF_REPO = "PokeBench/Tandem-4B-R2-GGUF"
 HF_BASE = f"https://huggingface.co/{HF_REPO}/resolve/main"
 
-# Published Tandem-4B-R2 GGUF variants + shared vision projector
+# Published Tandem-4B-R2 GGUF variants + shared vision projector (verified on HF)
 TANDEM_QUANTS: dict[str, dict[str, Any]] = {
     "Q4_K_M": {
-        "file": "Tandem-4B-R2-Q4_K_M.gguf",
-        "mmproj": "mmproj-Tandem-4B-R2-F16.gguf",
+        "file": "tandem-holo31-4b-r2-q4km.gguf",
+        "mmproj": "holo31-4b-mmproj.gguf",
         "size_gb": 2.6,
-        "mmproj_gb": 0.8,
+        "mmproj_gb": 0.64,
         "min_vram_gb": 5.5,
         "ctx_size": 16384,
     },
     "Q8_0": {
-        "file": "Tandem-4B-R2-Q8_0.gguf",
-        "mmproj": "mmproj-Tandem-4B-R2-F16.gguf",
-        "size_gb": 4.3,
-        "mmproj_gb": 0.8,
+        "file": "tandem-holo31-4b-r2.gguf",
+        "mmproj": "holo31-4b-mmproj.gguf",
+        "size_gb": 4.2,
+        "mmproj_gb": 0.64,
         "min_vram_gb": 8.0,
         "ctx_size": 24576,
     },

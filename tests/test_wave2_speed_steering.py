@@ -64,17 +64,18 @@ def test_32px_alignment_for_qwen_holo_tandem_models():
 
     # Default align=1 preserves exact original behavior
     assert fit_size(3024, 1964, 1280) == (1280, 831)
-    # 16:9 1080p -> 1280x736 (both exact multiples of 32, closer aspect than 704)
-    w, h = fit_size(1920, 1080, 1280, align=32)
-    assert (w, h) == (1280, 736) and w % 32 == 0 and h % 32 == 0
-    # Portrait 1080x1920 -> 736x1280
-    pw, ph = fit_size(1080, 1920, 1280, align=32)
-    assert (pw, ph) == (736, 1280) and pw % 32 == 0 and ph % 32 == 0
-    # Already-aligned 2560x1600 -> 1280x800
+    # 16:9 1080p keeps exact unstretched 1280x720 (snapping to 736 would add +2.2% Y stretch)
+    assert fit_size(1920, 1080, 1280, align=32) == (1280, 720)
+    # Portrait 1080x1920 keeps exact unstretched 720x1280
+    assert fit_size(1080, 1920, 1280, align=32) == (720, 1280)
+    # Already-aligned 2560x1600 -> 1280x800 (0% distortion)
     assert fit_size(2560, 1600, 1280, align=32) == (1280, 800)
+    # Near-32 aspect (e.g. MacBook 3024x1964 -> 1280x832, <0.2% distortion) snaps cleanly to 32px
+    w, h = fit_size(3024, 1964, 1280, align=32)
+    assert (w, h) == (1280, 832) and w % 32 == 0 and h % 32 == 0
 
-    img = downscale(Image.new("RGB", (1920, 1080)), 1280, align=32)
-    assert img.size == (1280, 736)
+    img = downscale(Image.new("RGB", (3024, 1964)), 1280, align=32)
+    assert img.size == (1280, 832)
 
 
 def test_capturer_snaps_frames_when_align_32():
@@ -82,17 +83,17 @@ def test_capturer_snaps_frames_when_align_32():
         name = "fake"
 
         def grab(self, display, max_edge):
-            return Image.new("RGB", (1280, 720), "white")
+            return Image.new("RGB", (1280, 831), "white")
 
     cap = Capturer(
         FakeBackend(),
-        DisplayGeometry(1, 0, 0, 1920, 1080, 1.0),
+        DisplayGeometry(1, 0, 0, 3024, 1964, 2.0),
         SessionClock(),
         max_edge=1280,
         align=32,
     )
     frame = cap.capture_once()
-    assert frame is not None and (frame.width, frame.height) == (1280, 736)
+    assert frame is not None and (frame.width, frame.height) == (1280, 832)
 
 
 # ------------------------------------------- 3. Mid-task voice steering

@@ -43,15 +43,19 @@ def fit_size(width: int, height: int, max_edge: int, *, align: int = 1) -> tuple
         target_ratio = width / max(1, height)
         cap = (max_edge // align) * align
         if w >= h:
-            w = _snap_dim(w, align, max_edge)
+            sw = _snap_dim(w, align, max_edge)
             lo = max(align, (h // align) * align)
             hi = min(cap, lo + align)
-            h = min((lo, hi), key=lambda c: abs(math.log((w / c) / target_ratio)))
+            sh = min((lo, hi), key=lambda c: abs(math.log((sw / c) / target_ratio)))
         else:
-            h = _snap_dim(h, align, max_edge)
+            sh = _snap_dim(h, align, max_edge)
             lo = max(align, (w // align) * align)
             hi = min(cap, lo + align)
-            w = min((lo, hi), key=lambda c: abs(math.log((c / h) / target_ratio)))
+            sw = min((lo, hi), key=lambda c: abs(math.log((c / sh) / target_ratio)))
+        # Never distort aspect ratio by >1% (e.g. stretching 16:9 1280x720 -> 1280x736
+        # adds +2.2% Y stretch and shifts raw clicks off target on 4B VLMs).
+        if abs(math.log((sw / sh) / target_ratio)) <= 0.01:
+            w, h = sw, sh
     return w, h
 
 
