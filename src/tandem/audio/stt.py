@@ -310,9 +310,17 @@ def resolve_auto_stt(config: Config) -> str:
 
 
 def make_stt(spec: str, config: Config) -> STT:
-    if spec.strip().lower() == "auto":
-        spec = resolve_auto_stt(config)
-    vendor, model = split_spec(spec)
+    raw = spec.strip()
+    # Composite Dual-STT Rescue syntax: "parakeet:local+openai:gpt-4o-mini-transcribe"
+    if "+" in raw:
+        left, right = (p.strip() for p in raw.split("+", 1))
+        if (":" in left or left.lower() == "auto") and (":" in right or right.lower() == "auto"):
+            from .rescue import DualSTTRescue
+
+            return DualSTTRescue(make_stt(left, config), make_stt(right, config))
+    if raw.lower() == "auto":
+        raw = resolve_auto_stt(config)
+    vendor, model = split_spec(raw)
     if vendor == "fake":
         return FakeSTT(model)
     if vendor == "parakeet":
