@@ -22,9 +22,13 @@ from ..act.events import HeldState, OSEvent, plan_events
 from ..act.aim import aim, intended_control
 from ..act.ax import active_window, element_chain, focused_selection_info, query_actionable_elements, read_document_texts
 from ..act.executor import Executor, Stoppable, Stopped
+from ..act.history import ActionHistory, CheckpointLedger
 from ..act.interrupt import UserInputMonitor
 from ..act.mapping import Mapping
 from ..act.ocr import read_window_ocr
+from ..act.atspi import read_window as read_controls_window
+from ..act.ax import press as ax_press
+from ..routines import RoutineRunner, RoutineStore
 from ..audio.agc import AdaptiveAGC
 from ..audio.echo import EchoCanceller
 from ..audio.listener import Listener
@@ -148,6 +152,9 @@ class TandemEngine(QObject):
             self._marks.show,
             ocr_read=lambda: read_window_ocr(incognito_shield=bool(self.prefs.get("incognito_shield", True))),
         )
+        self._history = ActionHistory()
+        self._checkpoint = CheckpointLedger()
+        self._routines = RoutineStore()
         self._scroll_speed: int | None = None  # index into SCROLL_SPEEDS while scrolling
         self._typed: list[int] = []  # characters in each thing we typed into the window below
         self._typed_pid = 0
@@ -1029,8 +1036,34 @@ class TandemEngine(QObject):
     async def _execute_task_inner(
         self, text: str, *, live_mode: bool, dry_run: bool, background_mode: bool = False
     ) -> None:
-        # 1. Try instant offline local command first (<15 ms, zero API cost!)
+        # 0. Check 2-minute HMAC Continue recovery checkpoint before routing
+        if text.strip().lower().rstrip(".!?") in {"continue", "resume", "keep going"}:
+            cp = self._checkpoint.consume()
+            if cp is not None:
+                text = cp.resume_prompt()
+                self.log_line.emit(f"Resuming 2-min checkpoint: {cp.task}")
+
+        # 1. Try instant offline local command & saved semantic routines first (<15 ms, zero API cost!)
         if self.prefs.get("local_commands", True):
+            matched_routine = self._routines.match(text)
+            if matched_routine is not None:
+                routine, slots = matched_routine
+                backend = self._get_live_backend() if live_mode else DryRunBackend()
+                runner = RoutineRunner(
+                    read_controls=read_controls_window,
+                    backend=backend,
+                    ax_press=ax_press if live_mode else None,
+                    active_window=active_window,
+                )
+                replay = await asyncio.to_thread(runner.run, routine, slots=slots, source="user", dry_run=dry_run)
+                if replay.completed:
+                    self.log_line.emit(f"Routine: {replay.summary}")
+                    self._last_result = ("done", replay.summary)
+                    self.state_changed.emit("Done")
+                    return
+                if replay.fallback_task:
+                    self.log_line.emit(f"Routine fallback -> planner: {replay.reason}")
+                    text = replay.fallback_task
             if await self._point(text):
                 return
             self._pointing.hide()  # whatever comes next, those numbers are out of date
@@ -1056,6 +1089,9 @@ class TandemEngine(QObject):
                 else:
                     if local_res.typed:
                         self._remember_typing(local_res.typed)
+                        self._history.record_type(local_res.typed)
+                    else:
+                        self._history.record_shortcut(text)
                     self.log_line.emit(f"Instant: {local_res.summary}")
                     self._last_result = ("done", local_res.summary)
                     self.state_changed.emit("Paused" if self._killswitch.stopped else "Done")
@@ -1138,8 +1174,15 @@ class TandemEngine(QObject):
 
             provider_vendor = split_spec(cfg.provider)[0]
             local_vlm = provider_vendor in {"openai-compatible", "ollama", "lmstudio", "vllm"}
+            fallback_prov = None
+            if cfg.fallback_provider:
+                try:
+                    fallback_prov = get_provider(cfg.fallback_provider, cfg)
+                except Exception:
+                    fallback_prov = None
             brain = Brain(
                 provider=provider,
+                fallback_provider=fallback_prov,
                 decider=decider,
                 ring=ring,
                 executor=executor,
@@ -1185,6 +1228,13 @@ class TandemEngine(QObject):
             summary = res.summary or res.error or res.status
             self.log_line.emit(f"Result ({res.status}): {summary}")
             self._last_result = (res.status, summary)
+            if res.status in {"stopped", "interrupted", "timeout", "max_turns"} and brain.confirmed:
+                self._checkpoint.save(
+                    task=text,
+                    window=brain._turn_window or "",
+                    completed_steps=brain.confirmed,
+                    remaining_hint=summary,
+                )
             if res.status == "done" or (dry_run and res.status in {"max_turns", "unverified"}):
                 self.state_changed.emit("Done")
             elif res.status in {"stopped", "interrupted"}:

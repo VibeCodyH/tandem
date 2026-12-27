@@ -151,7 +151,57 @@ def _post_events(backend, events: list[OSEvent]) -> None:
         backend.post(ev)
 
 
-def try_local_command(text: str, backend, *, dry_run: bool = False, platform: str | None = None) -> LocalCommandResult:
+def split_chained_commands(text: str) -> list[str]:
+    """Split unquoted `and` / `then` connectors into chained command segments.
+
+    Never splits inside single or double quotes, and leaves single commands
+    (or `type ...` dictations) untouched.
+    """
+    raw = (text or "").strip()
+    if not raw or re.match(r"^type\s+", raw, re.I):
+        return [raw] if raw else []
+    parts: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in {'"', "'"}:
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        m = re.match(r"\s+(?:and\s+then|and|then)\s+", raw[i:], re.I)
+        if m:
+            seg = "".join(buf).strip()
+            if seg:
+                parts.append(seg)
+            buf = []
+            i += m.end()
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def try_local_command(
+    text: str,
+    backend,
+    *,
+    dry_run: bool = False,
+    platform: str | None = None,
+    _allow_chain: bool = True,
+) -> LocalCommandResult:
     """Try to handle `text` locally without calling an AI model.
 
     Returns LocalCommandResult(matched=False) if the request should go to the LLM.
@@ -162,6 +212,33 @@ def try_local_command(text: str, backend, *, dry_run: bool = False, platform: st
     cleaned = _clean_utterance(raw)
     low = cleaned.lower()
     shortcuts = shortcut_phrases(platform)
+
+    # 0. Safe chained local commands ("select all and copy", "copy then next tab then paste").
+    # All-or-nothing: only runs when every segment resolves as a valid local command.
+    if _allow_chain:
+        segments = split_chained_commands(cleaned)
+        if 2 <= len(segments) <= 6:
+            previews = [
+                try_local_command(seg, backend, dry_run=True, platform=platform, _allow_chain=False)
+                for seg in segments
+            ]
+            if all(p.matched and not p.error for p in previews):
+                if dry_run:
+                    return LocalCommandResult(
+                        True,
+                        summary=" -> ".join(p.summary for p in previews),
+                        dry_run=True,
+                    )
+                summaries: list[str] = []
+                last_typed = ""
+                for seg in segments:
+                    res = try_local_command(seg, backend, dry_run=False, platform=platform, _allow_chain=False)
+                    if res.error:
+                        return LocalCommandResult(True, summary=" -> ".join(summaries), error=res.error)
+                    summaries.append(res.summary)
+                    if res.typed:
+                        last_typed = res.typed
+                return LocalCommandResult(True, summary=" -> ".join(summaries), typed=last_typed)
 
     # "scroll down three times", "page down twice"
     m = re.match(r"^(.+?) (twice|\S+ times)$", low)

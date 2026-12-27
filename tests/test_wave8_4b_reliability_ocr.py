@@ -489,8 +489,12 @@ def test_brain_oscillation_loop_guard_detects_abab():
     orig_settle = brain._settle
 
     async def fake_settle():
-        # Simulate the screen visibly toggling on each A/B click so nothing_moved stays 0
-        ring.push(_make_frame(clock, color=(200, 200, 200)))
+        # Simulate the screen visibly toggling on each A/B click so nothing_moved stays 0.
+        # Advance t past _last_dispatch_t explicitly so Windows' ~15.6 ms monotonic clock
+        # granularity never produces frame.t == _last_dispatch_t.
+        f = _make_frame(clock, color=(200, 200, 200))
+        f.t = max(f.t, (brain._last_dispatch_t or 0.0) + 0.01)
+        ring.push(f)
         return await orig_settle()
 
     brain._settle = fake_settle  # type: ignore[method-assign]

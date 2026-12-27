@@ -103,12 +103,20 @@ def _perm_checks_linux() -> list[tuple[str, str, str]]:
 
     # 3. Click / key / scroll injection
     can_uinput = os.access("/dev/uinput", os.W_OK)
+    from .act.gnome_portal import is_portal_available
+
+    portal_cap = is_portal_available() if wayland and not (hypr or sway) else None
     can_inject = can_uinput or bool(
         shutil.which("ydotool")
         or (not wayland and shutil.which("xdotool"))
         or ((sway or hypr) and shutil.which("wlrctl") and shutil.which("wtype"))
+        or (portal_cap and portal_cap.available)
     )
-    rows.append(("Post events", "ok" if can_inject else "MISSING", "clicks, keys and scrolling for --live / Drive"))
+    rows.append((
+        "Post events",
+        "ok (xdg-desktop-portal)" if (portal_cap and portal_cap.available and not can_uinput) else ("ok" if can_inject else "MISSING"),
+        "clicks, keys and scrolling for --live / Drive",
+    ))
 
     # 4. Unicode typing
     if wayland:
@@ -816,6 +824,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("wake-setup", help='install ~5 MB offline wake-word detector ("Hey Tandem")').set_defaults(
         func=cmd_wake_setup
     )
+    ms_p = sub.add_parser("model-setup", help="auto-detect VRAM/RAM and download local Tandem-4B-R2 GGUF")
+    ms_p.add_argument("--quant", choices=["Q4_K_M", "Q8_0"], help="override auto-selected quantization")
+    ms_p.set_defaults(func=cmd_model_setup)
+
+    conn_p = sub.add_parser("connect", help="register Tandem's local MCP server in Claude Code, Cursor, or Codex")
+    conn_p.add_argument("client", choices=["claude-code", "cursor", "codex"])
+    conn_p.add_argument("--uvx", action="store_true", help="configure `uvx tandem mcp` instead of local `tandem` path")
+    conn_p.add_argument("--dry-run", action="store_true", help="print the config update without writing to disk")
+    conn_p.set_defaults(func=cmd_connect)
     auto_p = sub.add_parser("autostart", help='start Tandem asleep at login, ready for "wake up"')
     auto_p.add_argument("state", choices=["on", "off"])
     auto_p.set_defaults(func=cmd_autostart)
@@ -911,6 +928,31 @@ def cmd_wake_setup(args) -> int:
     from .voice_setup import install_wake
 
     return _setup(install_wake)
+
+
+def cmd_model_setup(args) -> int:
+    from .model_setup import install_model
+
+    return _setup(lambda: install_model(quant=getattr(args, "quant", None)))
+
+
+def cmd_connect(args) -> int:
+    from .model_setup import connect_mcp_client
+
+    try:
+        path, rendered = connect_mcp_client(
+            args.client,
+            use_uvx=bool(getattr(args, "uvx", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+    except Exception as exc:
+        print(f"Failed: {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "dry_run", False):
+        print(f"[dry-run] Would write {path}:\n{rendered}")
+    else:
+        print(f"Connected Tandem MCP to {args.client} ({path}).")
+    return 0
 
 
 def cmd_autostart(args) -> int:

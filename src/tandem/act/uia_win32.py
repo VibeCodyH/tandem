@@ -410,6 +410,24 @@ def scroll_to(element: Any) -> bool:
         return False
 
 
+_supervised_worker: Any = None
+
+
+def read_window_supervised(win: WindowInfo | None = None, *, budget_s: float = 0.6) -> Any:
+    """Read Windows UIA controls in a Job-Object-supervised child process (`1.1 s` watchdog)."""
+    from .atspi import Reading
+    from .uia_worker import SupervisedUIAWorker
+
+    global _supervised_worker
+    win = win or active_window_info()
+    if win is None:
+        return Reading(problem="I cannot tell which window is active")
+    if _supervised_worker is None:
+        _supervised_worker = SupervisedUIAWorker()
+    targets = _on_screen(_supervised_worker.read_window(win, budget_s=budget_s))
+    return Reading(targets, win, "" if targets else "this app does not describe its controls")
+
+
 def is_available() -> bool:
     try:
         return _make_uia() is not None
