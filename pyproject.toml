@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tandem"
-version = "0.2.0"
+version = "0.3.0"
 description = "Open-source, model-agnostic voice-and-screen computer-use agent for Linux, macOS, and Windows"
 readme = "README.md"
 license = { text = "MIT" }
