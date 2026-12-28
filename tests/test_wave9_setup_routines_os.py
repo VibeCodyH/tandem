@@ -18,6 +18,7 @@ import httpx
 from PIL import Image
 import pytest
 
+from tandem import __version__
 from tandem.act.atspi import Reading, Target
 from tandem.act.atspi_jeepney import (
     AccessibleRef,
@@ -168,12 +169,20 @@ def test_install_model_and_connect_mcp_clients_and_cli(tmp_path):
     claude_data = json.loads(p_claude.read_text(encoding="utf-8"))
     assert "other" in claude_data["mcpServers"]
     assert claude_data["mcpServers"]["tandem"]["command"] == "uvx"
-    assert claude_data["mcpServers"]["tandem"]["args"] == ["tandem", "mcp"]
+    expected_uvx_args = [
+        "--from", f"git+https://github.com/VibeCodyH/tandem@v{__version__}", "tandem", "mcp",
+    ]
+    assert claude_data["mcpServers"]["tandem"]["args"] == expected_uvx_args
 
     # Connect Cursor
     p_cursor, _ = connect_mcp_client("cursor", home_dir=tmp_path)
     cursor_data = json.loads(p_cursor.read_text(encoding="utf-8"))
-    assert cursor_data["mcpServers"]["tandem"]["args"] == ["mcp"]
+    assert cursor_data["mcpServers"]["tandem"] == {
+        "command": sys.executable, "args": ["-m", "tandem.cli", "mcp"],
+    }
+    _, cursor_uvx = connect_mcp_client("cursor", home_dir=tmp_path, use_uvx=True, dry_run=True)
+    assert json.loads(cursor_uvx)["mcpServers"]["tandem"]["args"] == expected_uvx_args
+    assert json.loads(p_cursor.read_text(encoding="utf-8")) == cursor_data
 
     # Connect Codex TOML (idempotent update preserving existing config)
     codex_dir = tmp_path / ".codex"
@@ -182,7 +191,16 @@ def test_install_model_and_connect_mcp_clients_and_cli(tmp_path):
     p_codex, _ = connect_mcp_client("codex", home_dir=tmp_path, use_uvx=True)
     parsed = tomllib.loads(p_codex.read_text(encoding="utf-8"))
     assert parsed["model"] == "gpt-5"
-    assert parsed["mcp_servers"]["tandem"]["command"] == "uvx"
+    assert parsed["mcp_servers"]["tandem"] == {
+        "command": "uvx", "args": expected_uvx_args,
+    }
+    # Rerunning without --uvx replaces an old launcher rather than adding a duplicate.
+    _, _ = connect_mcp_client("codex", home_dir=tmp_path)
+    parsed = tomllib.loads(p_codex.read_text(encoding="utf-8"))
+    assert parsed["model"] == "gpt-5"
+    assert parsed["mcp_servers"]["tandem"] == {
+        "command": sys.executable, "args": ["-m", "tandem.cli", "mcp"],
+    }
 
     # CLI subcommand parsing
     parser = build_parser()

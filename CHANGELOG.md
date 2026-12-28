@@ -6,7 +6,7 @@ Major cross-platform, accessibility, local-audio, and local-4B reliability relea
 
 ### Accessibility & Nonverbal / Hands-Free Input
 - **Pointer-free direct accessibility execution & `Background (pointer stays yours)` mode** (`AT-SPI2`, macOS `AXUIElement`, Windows UI Automation `press`, `focus`, `set_value`, `scroll_to`).
-- **Optional webcam Face Switches (`pip install 'tandem[face]'`) & Semantic Head-Dwell** (`src/tandem/input/face_switch.py`): 52 ARKit blendshapes with hold debounce, hysteresis, and asymmetric wink guards (mouth open = silent emergency stop, eyebrow raise = confirm/wake, left wink = click, right wink = cancel) plus magnetic accessibility snapping.
+- **Optional webcam Face Switches (`python -m pip install -e '.[face]'` from the checkout in Tandem's environment) & Semantic Head-Dwell** (`src/tandem/input/face_switch.py`): 52 ARKit blendshapes with hold debounce, hysteresis, and asymmetric wink guards (mouth open = silent emergency stop, eyebrow raise = confirm/wake, left wink = click, right wink = cancel) plus magnetic accessibility snapping.
 - **Assistive & Controller `PointerTravel` drift presets** (`normal`, `assistive`, `controller`, `keys_only`) so tremors or stick drift never prematurely cancel tasks.
 - **`Show-Me` guidance mode** (`"where is Export"`, `"show me where Save is"`): highlights controls cleanly without clicking until you confirm.
 - **Instant offline local OCR clicking (`src/tandem/act/ocr.py`)**: Apple Vision on macOS, `rapidocr-onnxruntime` / `tesseract` + white-on-color inverted contrast pass on Linux & Windows — unlocks zero-LLM clicking inside Canvas, PDFs, Electron, and games.

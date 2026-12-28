@@ -101,7 +101,7 @@ def test_face_switch_custom_binding_and_missing_extra_error(monkeypatch):
 
     monkeypatch.setattr(FaceSwitchDetector, "is_available", staticmethod(lambda: False))
     loop = WebcamFaceLoop()
-    with pytest.raises(RuntimeError, match=r"tandem\[face\]"):
+    with pytest.raises(RuntimeError, match=r"pip install -e '\.\[face\]'"):
         loop.start()
 
 

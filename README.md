@@ -16,7 +16,7 @@ Hit one shortcut (or speak a wake word, or raise an eyebrow), say what you want,
 
 - **Runs on Linux (daily-tested), plus early preview for macOS & Windows:** Built and live-tested on Linux (Hyprland, Sway, X11), with macOS 14+ and Windows 10/11 backends + GNOME/KDE Wayland portal passing 3-OS CI and looking for real-world hardware testers.
 - **$0 local option that ties paid cloud models:** `Tandem-4B R2` (`2.6 GB` Q4_K_M, Apache-2.0) scores **82/130** on MiniWoB++ — matching paid Claude Haiku (`84/130`) with nothing leaving your machine.
-- **Built for real accessibility:** Pointer-free **Background mode** (`pointer stays yours`), tremor & controller-drift filters, **Show-Me** highlight-only guidance, offline OCR clicking for Canvas/PDFs/games, full-duplex software echo cancellation, local neural TTS, **Dual-STT rescue** for soft or accented speech, and an **early-preview** optional webcam Face Switches & Semantic Head-Dwell module (`tandem[face]`).
+- **Built for real accessibility:** Pointer-free **Background mode** (`pointer stays yours`), tremor & controller-drift filters, **Show-Me** highlight-only guidance, offline OCR clicking for Canvas/PDFs/games, full-duplex software echo cancellation, local neural TTS, **Dual-STT rescue** for soft or accented speech, and an **early-preview** optional webcam Face Switches & Semantic Head-Dwell module (the optional `face` extra).
 - **Privacy & safety by default:** Fail-closed pre-JPEG pixel blackout on password fields & vaults/incognito windows, sticky document-level prompt-injection tainting, `QuietWatch` speaker-spoof defense, verb-named confirmations (*"yes, send"*, *"yes, delete"*), and optional on-device speaker voiceprint lock.
 
 ---
@@ -47,13 +47,15 @@ tandem voice-setup               # offline Parakeet speech recognition (no key, 
 tandem tts-setup                 # local sherpa-onnx neural voice (replaces robotic system TTS)
 tandem wake-setup                # ~5 MB low-RAM "Hey Tandem" wake-word detector
 tandem autostart on              # start asleep at login, ready for "wake up"
-tandem connect claude-code       # also supports `cursor` and `codex` (add `--uvx` for uvx launcher)
+tandem connect claude-code       # also supports `cursor` and `codex`
 ```
+
+The default connection uses the locally installed Tandem environment. Optional `--uvx` starts Tandem from the corresponding version tag in this GitHub repository (requires uv, Git, and network access on first run); it does not install the unrelated PyPI package. If you previously used `--uvx`, update your checkout and rerun `tandem connect <client>` to replace the old launcher.
 
 ### Accessibility & Nonverbal Options
 
 - **Background mode (`pointer stays yours`):** Invokes buttons, checkboxes, and fields directly via OS accessibility (`AT-SPI2` / `AXUIElement` / Windows UI Automation) without hijacking your mouse pointer.
-- **Optional Webcam Face Switches & Semantic Head-Dwell (`pip install 'tandem[face]'`, Early Preview — needs real-webcam testing):** Maps MediaPipe's 52 ARKit blendshapes with hold debounce and asymmetric wink guards (natural two-eye blinks never misfire):
+- **Optional Webcam Face Switches & Semantic Head-Dwell (see optional extras below, Early Preview — needs real-webcam testing):** Maps MediaPipe's 52 ARKit blendshapes with hold debounce and asymmetric wink guards (natural two-eye blinks never misfire):
   - **Mouth open** → silent emergency **Stop**
   - **Eyebrow raise** → **Confirm / Wake**
   - **Left wink** → **Click** · **Right wink** → **Cancel / No**
@@ -136,12 +138,20 @@ git clone https://github.com/VibeCodyH/tandem; cd tandem
 .\install.ps1
 ```
 
-Optional extras:
+Optional extras: run these from the cloned Tandem repository, using the installer's virtual environment (not the unrelated public PyPI project named `tandem`).
 
+**Linux & macOS:**
 ```bash
-pip install -e '.[ui,voice]'        # Desktop GUI + microphone support
-pip install -e '.[face]'            # Optional webcam Face Switches & Semantic Head-Dwell
+.venv/bin/python -m pip install -e '.[ui,voice]'  # Desktop GUI + microphone support
+.venv/bin/python -m pip install -e '.[face]'      # Optional webcam Face Switches & Semantic Head-Dwell
 ```
+
+**Windows (PowerShell):**
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e '.[face]'
+```
+
+If the installer created the environment with uv and it does not have pip, use `uv pip install --python .venv/bin/python -e '.[face]'` (Windows: `uv pip install --python .venv\Scripts\python.exe -e '.[face]'`). The same approach works for the `ui,voice` extras.
 
 Then verify your setup and start Tandem:
 

@@ -32,6 +32,8 @@ from typing import Any, Callable
 
 import httpx
 
+from . import __version__
+
 Say = Callable[[str], None]
 
 HOME = Path.home() / ".local" / "share" / "tandem"
@@ -609,8 +611,16 @@ def connect_mcp_client(
     """Register Tandem's local MCP server in Claude Code, Cursor, or Codex config."""
     home = Path(home_dir) if home_dir else Path.home()
     name = client.strip().lower()
-    command = "uvx" if use_uvx else (shutil.which("tandem") or "tandem")
-    args = ["tandem", "mcp"] if use_uvx else ["mcp"]
+    if use_uvx:
+        # Never resolve the bare "tandem" package from PyPI: that name
+        # belongs to a different project. Match this installed release's tag.
+        command = "uvx"
+        args = ["--from", f"git+https://github.com/VibeCodyH/tandem@v{__version__}", "tandem", "mcp"]
+    else:
+        # Use the Python environment running this CLI, even when its venv
+        # (e.g. the Windows installer) is not on the client's PATH.
+        command = sys.executable
+        args = ["-m", "tandem.cli", "mcp"]
 
     if name in {"claude-code", "claude"}:
         cfg_path = home / ".claude.json"

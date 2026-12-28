@@ -310,7 +310,11 @@ class WebcamFaceLoop:
 
     def start(self) -> None:
         if not FaceSwitchDetector.is_available():
-            raise RuntimeError("Webcam Face Switches require optional extras: pip install 'tandem[face]'")
+            raise RuntimeError(
+                "Webcam Face Switches require the face extra. From the cloned Tandem repository, "
+                "use the same Python environment as Tandem to run: python -m pip install -e '.[face]' "
+                "(or uv pip install -e '.[face]' in that environment). See the README Install section."
+            )
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop.clear()

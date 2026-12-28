@@ -182,7 +182,7 @@ def _perm_checks_win32() -> list[tuple[str, str, str]]:
 
         rows.append(("Microphone", "ok (sounddevice)", "--voice"))
     except Exception:
-        rows.append(("Microphone", "MISSING", "pip install 'tandem[voice]'"))
+        rows.append(("Microphone", "MISSING", "python -m pip install -e '.[voice]' (from the Tandem repo)"))
     from .audio.stt import ParakeetLocalTranscription
 
     rows.append(("Offline speech", "ok" if ParakeetLocalTranscription.is_available() else "optional",
@@ -830,7 +830,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     conn_p = sub.add_parser("connect", help="register Tandem's local MCP server in Claude Code, Cursor, or Codex")
     conn_p.add_argument("client", choices=["claude-code", "cursor", "codex"])
-    conn_p.add_argument("--uvx", action="store_true", help="configure `uvx tandem mcp` instead of local `tandem` path")
+    conn_p.add_argument("--uvx", action="store_true", help="launch via uvx from this Tandem release's GitHub tag instead of the local Python environment")
     conn_p.add_argument("--dry-run", action="store_true", help="print the config update without writing to disk")
     conn_p.set_defaults(func=cmd_connect)
     auto_p = sub.add_parser("autostart", help='start Tandem asleep at login, ready for "wake up"')

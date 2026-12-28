@@ -148,7 +148,8 @@ async def mic_chunks(
         import sounddevice as sd
     except ImportError as exc:  # pragma: no cover - optional
         raise RuntimeError(
-            "live mic needs PipeWire (pw-record) on Linux or the voice extra: pip install 'tandem[voice]'"
+            "live mic needs PipeWire (pw-record) on Linux or the voice extra: "
+            "from the cloned Tandem repository, run python -m pip install -e '.[voice]' in Tandem's Python environment"
         ) from exc
     loop = asyncio.get_running_loop()
     q: asyncio.Queue[bytes] = asyncio.Queue()
